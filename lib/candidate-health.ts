@@ -35,3 +35,24 @@ export function candidateHealthLabel(
   if (status === 'done') return 'Unverified'
   return null
 }
+
+/** Why a failed candidate failed, from its health log: category, file and the compiler's own line. */
+export function healthFailureSummary(log: readonly string[] | undefined): string {
+  const lines = Array.isArray(log) ? log.filter((line): line is string => typeof line === 'string') : []
+  const last = (tag: string) => {
+    const prefix = `[EvoStack][${tag}] `
+    const line = [...lines].reverse().find((entry) => entry.startsWith(prefix))
+    return line ? line.slice(prefix.length).trim() : ''
+  }
+  const category = last('ERROR')
+  // Logs written before error details existed: keep showing their tail.
+  if (!category) return lines.slice(-3).join('\n')
+  const file = last('FILE')
+  const detail = last('DETAIL')
+  const attempts = lines.filter((entry) => entry.startsWith('[EvoStack][REPAIR] Attempt ')).length
+  return [
+    `${category}${file ? ` in ${file}` : ''}`,
+    detail,
+    attempts ? `Automatic repair did not fix it after ${attempts} attempt${attempts === 1 ? '' : 's'}.` : '',
+  ].filter(Boolean).join('\n')
+}

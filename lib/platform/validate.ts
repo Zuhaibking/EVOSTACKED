@@ -6,7 +6,7 @@
  * with field-level errors, and public (website) creates keep only fields the
  * blueprint marks `publicWritable`.
  */
-import { FIELD_TYPES, IDENT, type Collection, type Field, type Setting } from './types'
+import { FIELD_TYPES, IDENT, websiteMaySet, type Collection, type Field, type Setting } from './types'
 
 export type FieldErrors = Record<string, string>
 export type ValidationResult =
@@ -240,7 +240,7 @@ export function dataFields(collection: Collection): Field[] {
 /**
  * Validate a create/update payload against a collection.
  * - unknown + system keys are stripped
- * - public creates keep only `publicWritable` fields (required is enforced only for those)
+ * - public creates keep only the fields a website may set (required is enforced only for those)
  * - creates default the statusField to its first option and booleans to false
  */
 export function validateRecord(collection: Collection, input: unknown, opts: ValidateOptions): ValidationResult {
@@ -250,7 +250,7 @@ export function validateRecord(collection: Collection, input: unknown, opts: Val
   const fields = dataFields(collection)
 
   for (const field of fields) {
-    if (opts.public && !field.publicWritable) continue
+    if (opts.public && !websiteMaySet(collection, field)) continue
     if (!Object.prototype.hasOwnProperty.call(src, field.key)) continue
     const r = coerceValue(field, src[field.key], { public: opts.public })
     if (r.ok) data[field.key] = r.value
@@ -268,7 +268,7 @@ export function validateRecord(collection: Collection, input: unknown, opts: Val
     }
     if (!opts.lenient) {
       for (const f of fields) {
-        if (!f.required || (opts.public && !f.publicWritable) || f.key in errors) continue
+        if (!f.required || (opts.public && !websiteMaySet(collection, f)) || f.key in errors) continue
         if (isBlank(data[f.key])) errors[f.key] = `${f.label || f.key} is required`
       }
     }

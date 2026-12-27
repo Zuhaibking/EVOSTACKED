@@ -1,5 +1,5 @@
 import { generateBlueprint } from '@/lib/platform/blueprint'
-import { getMeta, isValidProjectId, provisionProject } from '@/lib/platform/db'
+import { countRecords, countSamples, getMeta, isValidProjectId, provisionProject } from '@/lib/platform/db'
 import { projectSpecSchema, type PlatformMeta } from '@/lib/platform/types'
 import ratelimit, { rateLimitKey } from '@/lib/ratelimit'
 import { getUserId } from '@/lib/server-auth'
@@ -14,7 +14,7 @@ const MAX_BODY = 4 * 1024 * 1024
 const MAX_FILES = 80
 const MAX_FILE_CHARS = 200_000
 const MAX_TOTAL_CHARS = 2_000_000
-/** Each generation = 2 LLM calls + a new SQLite file. */
+/** Each generation = 1 LLM call + a new SQLite file. */
 const PROVISIONS_PER_HOUR = 10
 
 // Concurrent provisions of the same project by the same user share one job (double clicks, retries).
@@ -25,6 +25,7 @@ const inflight: Map<string, Job> = g.__evoProvisionJobs ?? (g.__evoProvisionJobs
 /**
  * POST /api/p/{id}/provision[?force=1] (signed-in user → owner)
  * body { spec: ProjectSpec | null, brief: string, files?: { file_path, file_content }[] } → { meta }
+ * Creates empty collections; sample data is a separate, explicit request (../sample).
  * Idempotent: an existing backend is returned unchanged unless ?force=1.
  */
 export async function POST(req: Request, { params }: Ctx) {
@@ -39,6 +40,10 @@ export async function POST(req: Request, { params }: Ctx) {
     if (existing && existing.ownerId !== userId) return json({ error: 'forbidden', message: 'Only the project owner can do this' }, { status: 403 })
     const force = new URL(req.url).searchParams.get('force') === '1'
     if (existing && !force) return json({ meta: existing, existing: true })
+    // Setting up again replaces the database. Never do that to records the owner really collected.
+    if (existing && Object.values(countRecords(projectId)).reduce((sum, n) => sum + n, 0) > countSamples(projectId)) {
+      return json({ error: 'has_records', message: 'This backend already holds real records, so it was not replaced.' }, { status: 409 })
+    }
 
     // Join the same user's in-flight job; never hand another user's in-flight meta (ownerId, spec) out.
     const joinOrRefuse = async (p: Job) => p.ownerId !== userId
@@ -76,8 +81,8 @@ export async function POST(req: Request, { params }: Ctx) {
     if (current && current.ownerId !== userId) return json({ error: 'forbidden', message: 'Only the project owner can do this' }, { status: 403 })
 
     const job = (async () => {
-      const { blueprint, seed } = await generateBlueprint({ spec, brief, files })
-      return provisionProject({ projectId, ownerId: userId, spec, blueprint, seed, force: true })
+      const blueprint = await generateBlueprint({ spec, brief, files })
+      return provisionProject({ projectId, ownerId: userId, spec, blueprint, force: true })
     })()
     const entry: Job = { ownerId: userId, job }
     inflight.set(projectId, entry)

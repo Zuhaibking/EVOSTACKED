@@ -4,7 +4,10 @@ import { createGoogleGenerativeAI } from '@ai-sdk/google'
 import { createVertex } from '@ai-sdk/google-vertex'
 import { createMistral } from '@ai-sdk/mistral'
 import { createOpenAI } from '@ai-sdk/openai'
+import { wrapLanguageModel } from 'ai'
 import { createOllama } from 'ollama-ai-provider'
+import { AI_PROVIDER, hasOwnApiKey } from './ai-provider'
+import { isCandidateModel } from './candidate-models'
 import modelsList from './models.json'
 
 export type LLMModel = {
@@ -34,9 +37,7 @@ export class ModelNotAllowedError extends Error {
   }
 }
 
-export function hasOwnApiKey(config?: LLMModelConfig | null): boolean {
-  return typeof config?.apiKey === 'string' && config.apiKey.trim().length > 0
-}
+export { hasOwnApiKey }
 
 // Vertex always authenticates with server credentials, so a client key never makes it "theirs".
 function usesOwnKey(providerId: string, config?: LLMModelConfig | null) {
@@ -58,6 +59,10 @@ export function assertAllowedModel(
   if (!m || typeof m.id !== 'string' || typeof m.providerId !== 'string') {
     throw new ModelNotAllowedError('A model is required.')
   }
+  // A design slot may name another implemented provider (lib/candidate-models.ts). Everything
+  // else runs on OpenAI, with the server key or the user's own OpenAI key.
+  if (isCandidateModel({ id: m.id, providerId: m.providerId })) return
+  if (m.providerId !== AI_PROVIDER.id) throw new ModelNotAllowedError(`EvoStack runs on ${AI_PROVIDER.name} only; "${m.providerId}/${m.id}" is not available.`)
   if (usesOwnKey(m.providerId, config)) return
   if (!isAllowedModel({ id: m.id, providerId: m.providerId })) {
     throw new ModelNotAllowedError(
@@ -106,6 +111,22 @@ function clientBaseURL(value: unknown): string | undefined {
   }
 }
 
+/** GPT-5 and later reason first and reject sampling settings; callers pass one set of options for every model. */
+function openaiModel(model: Parameters<typeof wrapLanguageModel>[0]['model'], id: string) {
+  if (!/^gpt-[5-9]/.test(id)) return model
+  return wrapLanguageModel({
+    model,
+    middleware: {
+      specificationVersion: 'v4',
+      transformParams: async ({ params }) => ({
+        ...params,
+        temperature: undefined, topP: undefined, frequencyPenalty: undefined, presencePenalty: undefined,
+        providerOptions: { ...params.providerOptions, openai: { reasoningEffort: 'low', ...params.providerOptions?.openai } },
+      }),
+    },
+  })
+}
+
 export function getModelClient(model: LLMModel, config: LLMModelConfig) {
   assertAllowedModel(model, config)
   const { id: modelNameString, providerId } = model
@@ -117,7 +138,7 @@ export function getModelClient(model: LLMModel, config: LLMModelConfig) {
 
   const providerConfigs = {
     anthropic: () => createAnthropic({ apiKey, baseURL })(modelNameString),
-    openai: () => createOpenAI({ apiKey, baseURL })(modelNameString),
+    openai: () => openaiModel(createOpenAI({ apiKey, baseURL })(modelNameString), modelNameString),
     google: () =>
       createGoogleGenerativeAI({ apiKey, baseURL })(modelNameString),
     mistral: () => createMistral({ apiKey, baseURL })(modelNameString),

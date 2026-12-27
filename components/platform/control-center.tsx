@@ -6,13 +6,14 @@ import { ChartPalette, formatValue, setPlatformCurrency } from './charts'
 import { CalendarModule } from './modules/calendar-module'
 import { KanbanModule } from './modules/kanban-module'
 import { RecordDrawer } from './modules/record-drawer'
+import { apiFetch, ListSwitchContext } from './modules/shared'
 import { TableModule } from './modules/table-module'
 import { Overview } from './overview'
 import { PlatformIcon } from './platform-icon'
 import { SettingsPanel } from './settings-panel'
 import { usePlatformEvents, type RealtimeMode } from './use-platform-events'
 import { WorkflowsPanel } from './workflows-panel'
-import type { Blueprint, Collection, Module, PlatformEvent, PlatformMeta, RecordRow } from '@/lib/platform/types'
+import { mainMoneyField, type Blueprint, type Collection, type Module, type PlatformEvent, type PlatformMeta, type RecordRow } from '@/lib/platform/types'
 import { cn } from '@/lib/utils'
 import {
   ArrowLeft,
@@ -87,13 +88,8 @@ function moneyFromPayload(payload: unknown, col?: Collection) {
   if (!col || !payload || typeof payload !== 'object') return null
   const p = payload as Record<string, unknown>
   const rec = (p.record && typeof p.record === 'object' ? p.record : p.data && typeof p.data === 'object' ? p.data : p) as Record<string, unknown>
-  const money = col.fields.filter((f) => f.type === 'money')
-  const pref = [...money].sort((a, b) => Number(/total|amount|price|value/.test(b.key)) - Number(/total|amount|price|value/.test(a.key)))
-  for (const f of pref) {
-    const v = Number(rec[f.key])
-    if (rec[f.key] !== null && rec[f.key] !== '' && Number.isFinite(v)) return formatValue(v, 'money')
-  }
-  return null
+  const field = mainMoneyField(col.fields, (f) => rec[f.key] !== null && rec[f.key] !== '' && Number.isFinite(Number(rec[f.key])))
+  return field ? formatValue(Number(rec[field.key]), 'money') : null
 }
 
 /* ───────────────────────── toasts ───────────────────────── */
@@ -334,8 +330,9 @@ function CommandPalette({ open, onClose, modules, onPick, counts }: { open: bool
 }
 
 /* ───────────────────────── Control Center ───────────────────────── */
-export function ControlCenter({ meta, counts: initialCounts }: { meta: PlatformMeta; counts: Record<string, number> }) {
+export function ControlCenter({ meta, counts: initialCounts, samples: initialSamples }: { meta: PlatformMeta; counts: Record<string, number>; samples: number }) {
   const projectId = meta.projectId
+  const [settings, setSettings] = useState(meta.blueprint?.settings ?? [])
   const blueprint = useMemo<Blueprint>(() => {
     const b = meta.blueprint
     return {
@@ -345,9 +342,9 @@ export function ControlCenter({ meta, counts: initialCounts }: { meta: PlatformM
       metrics: b?.metrics ?? [],
       charts: b?.charts ?? [],
       workflows: b?.workflows ?? [],
-      settings: b?.settings ?? [],
+      settings,
     }
-  }, [meta.blueprint])
+  }, [meta.blueprint, settings])
   setPlatformCurrency(blueprint.settings.find((s) => /currency/i.test(s.key))?.value)
   const appName = meta.appName || blueprint.appName || 'Your app'
 
@@ -366,6 +363,11 @@ export function ControlCenter({ meta, counts: initialCounts }: { meta: PlatformM
   const [activeKey, setActiveKey] = useState(() => modules[0]?.key ?? 'overview')
   const [collapsed, setCollapsed] = useState(false)
   const [counts, setCounts] = useState(initialCounts)
+  const [samples, setSamples] = useState(initialSamples)
+  const [samplesBusy, setSamplesBusy] = useState(false)
+  const [confirmRemove, setConfirmRemove] = useState(false)
+  const [feedVersion, setFeedVersion] = useState(0)
+  const [listViews, setListViews] = useState<Record<string, boolean>>({})
   const [refreshKeys, setRefreshKeys] = useState<Record<string, number>>({})
   const [tick, setTick] = useState(0)
   const [flash, setFlash] = useState<Record<string, number>>({})
@@ -396,7 +398,10 @@ export function ControlCenter({ meta, counts: initialCounts }: { meta: PlatformM
   const openCollection = useCallback(
     (collection: string) => {
       const m = modules.find((x) => x.collection === collection && x.kind === 'table') ?? modules.find((x) => x.collection === collection)
-      if (m) go(m.key)
+      if (!m) return
+      // Opened from a new record: a list shows it whatever its date or status.
+      setListViews((views) => ({ ...views, [m.key]: true }))
+      go(m.key)
     },
     [modules, go],
   )
@@ -426,8 +431,9 @@ export function ControlCenter({ meta, counts: initialCounts }: { meta: PlatformM
       try {
         const res = await fetch(`/api/p/${encodeURIComponent(projectId)}`, { cache: 'no-store' })
         if (!res.ok) return
-        const body = (await res.json()) as { counts?: Record<string, number> }
+        const body = (await res.json()) as { counts?: Record<string, number>; samples?: number }
         if (body.counts) setCounts(body.counts)
+        if (typeof body.samples === 'number') setSamples(body.samples)
       } catch {
         /* keep last known counts */
       }
@@ -441,6 +447,30 @@ export function ControlCenter({ meta, counts: initialCounts }: { meta: PlatformM
       refreshCounts()
     },
     [refreshCounts],
+  )
+
+  const changeSamples = useCallback(
+    async (method: 'POST' | 'DELETE') => {
+      setSamplesBusy(true)
+      try {
+        const r = await apiFetch<{ added?: number; removed?: number }>(`/api/p/${encodeURIComponent(projectId)}/sample`, { method, ...(method === 'POST' ? { json: {} } : {}) })
+        setSamples(method === 'POST' ? (r.added ?? 0) : 0)
+        setRefreshKeys((keys) => Object.fromEntries(blueprint.collections.map((c) => [c.key, (keys[c.key] ?? 0) + 1])))
+        setFeedVersion((v) => v + 1)
+        bump(null)
+        notify(
+          method === 'POST'
+            ? { tone: 'success', title: `${r.added ?? 0} sample records loaded`, description: 'They are marked “Sample” and can be removed at any time.' }
+            : { tone: 'success', title: `${r.removed ?? 0} sample records removed`, description: 'Your own records were not touched.' },
+        )
+      } catch (e) {
+        notify({ tone: 'error', title: method === 'POST' ? 'Couldn’t load sample data' : 'Couldn’t remove sample data', description: e instanceof Error ? e.message : undefined })
+      } finally {
+        setSamplesBusy(false)
+        setConfirmRemove(false)
+      }
+    },
+    [projectId, blueprint.collections, bump, notify],
   )
 
   const onEvent = useCallback(
@@ -468,7 +498,7 @@ export function ControlCenter({ meta, counts: initialCounts }: { meta: PlatformM
     [blueprint, modules, bump, pushToast],
   )
 
-  const { mode, events } = usePlatformEvents(projectId, { onEvent })
+  const { mode, events } = usePlatformEvents(projectId, { onEvent, version: feedVersion })
 
   // ⌘K / Ctrl+K command palette
   useEffect(() => {
@@ -521,6 +551,9 @@ export function ControlCenter({ meta, counts: initialCounts }: { meta: PlatformM
             onOpenCollection={openCollection}
             onOpenModule={openKind}
             onQuickCreate={quickCreate}
+            onLoadSamples={() => void changeSamples('POST')}
+            onSamplesChanged={refreshCounts}
+            samplesBusy={samplesBusy}
             notify={notify}
           />
         )
@@ -529,9 +562,11 @@ export function ControlCenter({ meta, counts: initialCounts }: { meta: PlatformM
       case 'calendar': {
         if (!activeCol) return null
         const props = { projectId, collection: activeCol, blueprint, refreshKey: rk(activeCol.key) }
-        if (active.kind === 'kanban' && activeCol.statusField) return <KanbanModule {...props} />
-        if (active.kind === 'calendar' && activeCol.dateField) return <CalendarModule {...props} />
-        return <TableModule {...props} />
+        const Visual = active.kind === 'kanban' && activeCol.statusField ? KanbanModule : active.kind === 'calendar' && activeCol.dateField ? CalendarModule : null
+        if (!Visual || active.kind === 'table') return <TableModule {...props} />
+        const list = listViews[active.key] ?? false
+        const setList = (next: boolean) => setListViews((views) => ({ ...views, [active.key]: next }))
+        return <ListSwitchContext.Provider value={{ kind: active.kind, list, setList }}>{list ? <TableModule {...props} /> : <Visual {...props} />}</ListSwitchContext.Provider>
       }
       case 'analytics':
         return <Analytics projectId={projectId} blueprint={blueprint} counts={counts} refreshKey={tick} />
@@ -540,7 +575,7 @@ export function ControlCenter({ meta, counts: initialCounts }: { meta: PlatformM
       case 'workflows':
         return <WorkflowsPanel projectId={projectId} blueprint={blueprint} events={events} notify={notify} />
       case 'settings':
-        return <SettingsPanel projectId={projectId} blueprint={blueprint} notify={notify} />
+        return <SettingsPanel projectId={projectId} blueprint={blueprint} notify={notify} onSaved={setSettings} />
       default:
         return null
     }
@@ -703,6 +738,32 @@ export function ControlCenter({ meta, counts: initialCounts }: { meta: PlatformM
             <span className="hidden sm:inline">Back to builder</span>
           </Link>
         </header>
+
+        {samples > 0 && (
+          <div className="flex shrink-0 flex-wrap items-center justify-between gap-x-4 gap-y-2 border-b border-amber-500/30 bg-amber-500/10 px-4 py-2 text-xs text-foreground sm:px-6" role="status">
+            <span>
+              <span className="font-medium">
+                {samples.toLocaleString()} sample record{samples === 1 ? '' : 's'}
+              </span>{' '}
+              included in these figures. Your website never shows them.
+            </span>
+            {confirmRemove ? (
+              <span className="flex items-center gap-2">
+                <span>Remove sample records only?</span>
+                <button type="button" onClick={() => setConfirmRemove(false)} disabled={samplesBusy} className="rounded-md px-2 py-1 font-medium hover:bg-foreground/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+                  Cancel
+                </button>
+                <button type="button" onClick={() => void changeSamples('DELETE')} disabled={samplesBusy} className="rounded-md bg-foreground px-2 py-1 font-medium text-background hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60">
+                  {samplesBusy ? 'Removing…' : 'Remove'}
+                </button>
+              </span>
+            ) : (
+              <button type="button" onClick={() => setConfirmRemove(true)} className="rounded-md px-2 py-1 font-medium underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+                Remove sample data
+              </button>
+            )}
+          </div>
+        )}
 
         <main className="cc-scroll relative flex-1 overflow-y-auto">
           <div key={active?.key} className="cc-fade px-4 py-5 sm:px-6 lg:px-8 lg:py-6">

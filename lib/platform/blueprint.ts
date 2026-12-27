@@ -1,20 +1,24 @@
 /**
  * EvoStack Platform — Blueprint generation + normalization (BLUEPRINT agent).
  *
- * generateBlueprint({spec, brief, files}) → {blueprint, seed}
+ * generateBlueprint({spec, brief, files}) → blueprint (schema and configuration only, no records)
  *   1. pick a preset (spec.projectType, or keyword inference from the brief),
- *   2. let gpt-4.1 adapt/extend it for THIS business (generateObject + blueprintSchema, temp 0.2, 45 s hard timeout),
+ *   2. let the server model (lib/ai-provider.ts) adapt/extend it for THIS business (generateObject + blueprintSchema, temp 0.2, 45 s hard timeout),
  *   3. normalizeBlueprint() the result (sanitized keys, valid references, caps, core modules),
- *   4. seed = preset rows for kept/renamed collections (conformed to the new fields) + deterministic
- *      synthesized rows for new collections. ANY failure → the normalized preset + its seed.
+ *   4. alignBlueprintToForms(): every form on the generated website gets a collection that accepts it.
+ *   ANY failure → the normalized preset, aligned the same way.
+ *
+ * sampleRows(blueprint) builds demo records without a model. They are only ever written when the owner
+ * asks for them (POST /api/p/{id}/sample) and stay marked as samples.
  *
  * Server-only (uses the server OpenAI key through getModelClient). See presets.ts for the
  * seed-value and workflow-action conventions the runtime relies on.
  */
 import { generateObject, type LanguageModel } from 'ai'
-import { z } from 'zod'
 
+import { BACKUP_MODEL } from '../ai-provider'
 import { getModelClient } from '../models'
+import { alignBlueprintToForms, extractFormHints, type FormHints } from './forms'
 import {
   CORE_MODULE_KINDS, LUCIDE_ICONS, MODULE_GROUPS, PRESET_KEYS, collectionModule, coreModule, iconFor, inferGroup,
   inferModuleKind, presetKeyForType, rawPresetBlueprint, rawPresetSeed, seedClock, sortModules, stampCreatedAt,
@@ -133,7 +137,8 @@ function normalizeField(raw: unknown, resolve: Resolver): Field | null {
     if (!relation) type = 'text'
   }
   return {
-    key, label: label || humanize(key), type, required: bool(o.required), options, relation,
+    // A link to another collection is never required: that collection starts empty.
+    key, label: label || humanize(key), type, required: bool(o.required) && type !== 'relation', options, relation,
     showInTable: bool(o.showInTable, true), publicWritable: bool(o.publicWritable),
   }
 }
@@ -544,12 +549,6 @@ export function blueprintProblems(b: Blueprint): string[] {
 export function presetBlueprint(type?: ProjectType | PresetKey | string | null): Blueprint {
   return normalizeBlueprint(rawPresetBlueprint(type))
 }
-/** Seed rows for the preset (8–20 per collection), conformed to presetBlueprint(type). */
-export function presetSeed(type?: ProjectType | PresetKey | string | null, now = Date.now()): SeedData {
-  const bp = presetBlueprint(type)
-  return conformSeed(bp, bp, rawPresetSeed(type, now), now)
-}
-
 // ───────────────────────── preset inference ─────────────────────────
 const PRESET_HINTS: [PresetKey, RegExp][] = [
   ['restaurant', /restaurant|bistro|caf[eé]|coffee shop|bakery|pizzeria|diner|eatery|trattoria|osteria|sushi|taqueria|brunch|food truck|takeout|take-away|dine-in|menu|kitchen|chef|catering|reservations? (for|of) tables?/g],
@@ -583,39 +582,12 @@ function choosePreset(spec: ProjectSpec | null, brief: string): { presetKey: Pre
   return { presetKey, projectType: spec?.projectType ?? PRESET_TO_TYPE[presetKey] }
 }
 
-// ───────────────────────── website form hints ─────────────────────────
-const NON_FORM_NAMES = /^(viewport|description|keywords|author|robots|generator|theme-color|application-name|format-detection|referrer|color-scheme|og:|twitter:|apple-|msapplication|csrf|_)/
-export type FormHints = { forms: Record<string, string[]>; names: string[] }
-/** Grep generated website files for `data-evo-collection` forms and input `name=` attributes. */
-export function extractFormHints(files: { file_path: string; file_content: string }[] = []): FormHints {
-  const forms: Record<string, Set<string>> = {}
-  const names = new Set<string>()
-  const nameRe = /\bname\s*=\s*\{?\s*["'`]([a-z][A-Za-z0-9_\-[\]]{0,40})["'`]/g
-  for (const file of files.slice(0, 60)) {
-    const src = String(file?.file_content ?? '').slice(0, 250_000)
-    if (!src) continue
-    for (const m of src.matchAll(/data-evo-collection\s*=\s*\{?\s*["'`]([^"'`]{1,60})["'`]/g)) {
-      const key = toIdent(m[1], '')
-      if (!key) continue
-      const region = src.slice(m.index ?? 0, (m.index ?? 0) + 8000)
-      const end = region.search(/<\/form>/i)
-      const scope = end > 0 ? region.slice(0, end) : region
-      const set = (forms[key] ??= new Set())
-      for (const n of scope.matchAll(nameRe)) if (!NON_FORM_NAMES.test(n[1])) set.add(n[1])
-      for (const n of scope.matchAll(/data-evo-field\s*=\s*\{?\s*["'`]([^"'`]{1,40})["'`]/g)) set.add(n[1])
-    }
-    for (const n of src.matchAll(nameRe)) if (!NON_FORM_NAMES.test(n[1])) names.add(n[1])
-    for (const n of src.matchAll(/data-evo-field\s*=\s*\{?\s*["'`]([^"'`]{1,40})["'`]/g)) names.add(n[1])
-  }
-  return { forms: Object.fromEntries(Object.entries(forms).map(([k, v]) => [k, [...v].slice(0, 30)])), names: [...names].slice(0, 80) }
-}
-
 // ───────────────────────── LLM adaptation ─────────────────────────
 const ICON_SUGGESTIONS = 'ShoppingCart, ShoppingBag, Package, Tag, Users, UserCog, UserPlus, Building2, CalendarDays, CalendarCheck, Clock, UtensilsCrossed, ChefHat, Briefcase, Target, KanbanSquare, FolderKanban, ListTodo, Receipt, CreditCard, Percent, DollarSign, LifeBuoy, Inbox, Sparkles, Scissors, PawPrint, Truck, MapPin, Star, GraduationCap, Ticket, Home, Gauge, Layers, BarChart3, Activity, Workflow, Settings, LayoutDashboard'
 const INSTRUCTIONS = `You are an expert operations architect. You design the backend (database collections + automations) and the admin Control Center for ONE specific small business whose public website has already been generated.
 
 You receive a PRESET blueprint for the closest business archetype. Adapt and extend it so it fits THIS business exactly:
-- Rename domain terms in labels/descriptions to the business's own vocabulary. KEEP existing collection and field keys whose meaning is unchanged (sample data is keyed by them); rename keys only when the concept really changes.
+- Rename domain terms in labels/descriptions to the business's own vocabulary. KEEP existing collection and field keys whose meaning is unchanged; rename keys only when the concept really changes.
 - Remove collections, fields, metrics or workflows that make no sense here; add domain-specific fields, collections (≤ 7 total, ≤ 12 fields each), workflows and settings the business clearly needs (from the spec's entities, workflows, features, integrations and the brief).
 - keys: snake_case /^[a-z][a-z0-9_]*$/; collection keys plural. Never define id, created_at or updated_at fields (system columns).
 - Field types: text, longtext, number, money, boolean, date, datetime, email, phone, url, image, enum, relation, tags. enum needs ≥2 options (FIRST option = default for new records; statuses lowercase snake_case). relation sets "relation" to the target collection key and stores the target's title. options [] and relation null when not applicable.
@@ -628,8 +600,8 @@ You receive a PRESET blueprint for the closest business archetype. Adapt and ext
   · notify {message using {{field_key}} placeholders of the triggering record}
   · set_field {collection null = the triggering record, field, value}
   · adjust_number {collection = a collection the trigger record links to via a relation field, field = number field, value like "-1"}
-  · create_record {collection, value = JSON object string mapping target fields to literals or {{field_key}} placeholders}
-- Settings (5–10): business name, currency (select), taxes, opening hours, booking/buffer rules, policies, notification toggles — whatever this business configures. All values are strings.
+  · create_record {collection, value = JSON object string mapping target fields to literals or {{field_key}} placeholders}. If customers have their own collection, add one that saves the customer from each new order or booking.
+- Settings (5–10): business name, currency (select), taxes, opening hours, booking/buffer rules, policies, notification toggles — whatever this business configures. All values are strings. Contact details (email, phone, address) only when the brief states them, otherwise an empty value; never invent them.
 - Be concise (output size matters): labels 1–3 words, collection/workflow/setting descriptions ≤ 8 words, module descriptions "". Return the COMPLETE blueprint.`
 
 function compactSpec(spec: ProjectSpec | null): string {
@@ -665,29 +637,18 @@ function buildPrompt(spec: ProjectSpec | null, brief: string, hints: FormHints, 
   ].join('\n')
 }
 
-/** On-domain catalog names/prices (parallel, small call) so seeded menus/products/services fit THIS business. */
-const catalogSampleSchema = z.object({
-  items: z.array(z.object({ name: z.string(), brand: z.string(), category: z.string(), price: z.number(), description: z.string() })),
-})
-export type CatalogSample = z.infer<typeof catalogSampleSchema>['items'][number]
-const CATALOG_NOUN: Record<PresetKey, string> = {
-  ecommerce: 'products it sells', saas: 'pricing plans', restaurant: 'menu dishes and drinks', agency: '',
-  booking: 'bookable services or packages', generic: 'products, services or packages it offers',
-}
-async function sampleCatalog(model: LanguageModel, spec: ProjectSpec | null, brief: string, presetKey: PresetKey, signal: AbortSignal): Promise<CatalogSample[]> {
-  if (!CATALOG_NOUN[presetKey]) return []
-  const { object } = await generateObject({
-    model, schema: catalogSampleSchema, schemaName: 'catalog', temperature: 0.4, maxRetries: 0, abortSignal: signal,
-    prompt: `Business:\n${compactSpec(spec)}\n\nBrief: ${brief.slice(0, 1200) || '—'}\n\nList 12 realistic ${CATALOG_NOUN[presetKey]} for THIS business (believable names a real owner would use, varied categories, realistic prices in USD as plain numbers, brand/maker when the business sells branded goods else "", one-line descriptions ≤ 12 words).`,
-  })
-  return object.items.filter(i => str(i.name)).slice(0, 16)
-}
-
 const NAME_SETTING_RE = /(^|_)(store|shop|business|restaurant|agency|studio|salon|clinic|product|company|brand|app|site)_name$/
 function withAppName(bp: Blueprint, spec: ProjectSpec | null): Blueprint {
   const name = str(spec?.name, 60)
   if (!name) return bp
   return { ...bp, appName: name, settings: bp.settings.map(s => (NAME_SETTING_RE.test(s.key) && s.type === 'text' ? { ...s, value: name } : s)) }
+}
+
+const CONTACT_SETTING_RE = /(^|_)(email|phone|address|website|url|hours)(_|$)/
+/** Presets and models fill in plausible contact details. Keep only what the owner's brief or website really says. */
+function withoutInventedContacts(bp: Blueprint, known: string): Blueprint {
+  const text = known.toLowerCase()
+  return { ...bp, settings: bp.settings.map((s) => (s.type === 'text' && CONTACT_SETTING_RE.test(s.key) && s.value && !text.includes(s.value.toLowerCase()) ? { ...s, value: '' } : s)) }
 }
 
 export type GenerateBlueprintInput = {
@@ -700,27 +661,25 @@ export type GenerateBlueprintInput = {
   onInfo?: (info: { source: 'llm' | 'preset'; presetKey: PresetKey; ms: number; error?: string }) => void
 }
 
-/** Generate the project's Blueprint + seed rows. Never throws: any failure → normalized preset. */
-export async function generateBlueprint(input: GenerateBlueprintInput): Promise<{ blueprint: Blueprint; seed: SeedData }> {
+/** Generate the project's Blueprint. Never throws: any failure → normalized preset. */
+export async function generateBlueprint(input: GenerateBlueprintInput): Promise<Blueprint> {
   const started = Date.now()
   const spec = input?.spec ?? null
   const brief = String(input?.brief ?? '')
   const { presetKey, projectType } = choosePreset(spec, brief)
-  const now = Date.now()
-  const preset = withAppName(normalizeBlueprint({ ...rawPresetBlueprint(presetKey), projectType }), spec)
-  const pSeed = rawPresetSeed(presetKey, now)
-  let catalog: Promise<CatalogSample[]> = Promise.resolve([])
-  const settled = (ms: number) => Promise.race([catalog, new Promise<CatalogSample[]>(r => setTimeout(() => r([]), ms).unref?.())])
-  const fallback = async (error: string) => {
+  const files = Array.isArray(input?.files) ? input.files : []
+  const hints = extractFormHints(files)
+  const known = `${brief}\n${specText(spec)}\n${files.map(f => f.file_content).join('\n')}`
+  const finish = (bp: Blueprint) => alignBlueprintToForms(withoutInventedContacts(withAppName(bp, spec), known), hints).blueprint
+  const preset = normalizeBlueprint({ ...rawPresetBlueprint(presetKey), projectType })
+  const fallback = (error: string) => {
     input?.onInfo?.({ source: 'preset', presetKey, ms: Date.now() - started, error })
-    return { blueprint: preset, seed: conformSeed(preset, preset, pSeed, now, await settled(0)) }
+    return finish(preset)
   }
   const ctrl = new AbortController()
   let timer: ReturnType<typeof setTimeout> | undefined
   try {
-    const hints = extractFormHints(Array.isArray(input?.files) ? input.files : [])
-    const model = getModelClient({ id: 'gpt-4.1', provider: 'EvoStack', providerId: 'openai', name: 'Asta' }, {}) as LanguageModel
-    catalog = sampleCatalog(model, spec, brief, presetKey, ctrl.signal).catch(() => [] as CatalogSample[])
+    const model = getModelClient(BACKUP_MODEL, {}) as LanguageModel
     const timeout = new Promise<never>((_, reject) => {
       timer = setTimeout(() => { ctrl.abort(); reject(new Error(`timed out after ${input?.timeoutMs ?? 45_000} ms`)) }, input?.timeoutMs ?? 45_000)
     })
@@ -732,23 +691,22 @@ export async function generateBlueprint(input: GenerateBlueprintInput): Promise<
       }),
       timeout,
     ])
-    const blueprint = withAppName(normalizeBlueprint({ ...result.object, projectType }), spec)
+    const blueprint = normalizeBlueprint({ ...result.object, projectType })
     const problems = blueprintProblems(blueprint)
-    if (problems.length) return await fallback(`invalid after normalize: ${problems.slice(0, 3).join('; ')}`)
-    // the catalog call is much smaller and normally done already; never wait more than a few seconds for it
-    const samples = await settled(4_000)
+    if (problems.length) return fallback(`invalid after normalize: ${problems.slice(0, 3).join('; ')}`)
+    console.log(`[blueprint] ${BACKUP_MODEL.id}: ${result.usage?.inputTokens ?? '?'} input, ${result.usage?.outputTokens ?? '?'} output tokens`)
     input?.onInfo?.({ source: 'llm', presetKey, ms: Date.now() - started })
-    return { blueprint, seed: conformSeed(blueprint, preset, pSeed, now, samples) }
+    return finish(blueprint)
   } catch (err) {
     console.warn('[blueprint] generation failed, using preset:', presetKey, err instanceof Error ? err.message : err)
-    return await fallback(err instanceof Error ? err.message : String(err))
+    return fallback(err instanceof Error ? err.message : String(err))
   } finally {
     if (timer) clearTimeout(timer)
     ctrl.abort() // cancel anything still in flight (no-op when finished)
   }
 }
 
-// ───────────────────────── seed: conform preset rows + synthesize new ones ─────────────────────────
+// ───────────────────────── sample data: conform preset rows + synthesize new ones ─────────────────────────
 const FIRST = ['Ava', 'Liam', 'Sofia', 'Noah', 'Maya', 'Ethan', 'Chloe', 'Lucas', 'Isla', 'Mateo', 'Zara', 'Owen', 'Priya', 'Leo', 'Hana', 'Diego', 'Grace', 'Omar', 'Elena', 'Jonah', 'Mia', 'Kofi', 'Nora', 'Sam']
 const LAST = ['Thompson', 'Patel', 'Rossi', 'Kim', 'Garcia', 'Nguyen', 'Brooks', 'Martin', 'Okafor', 'Schmidt', 'Haddad', 'Lindqvist', 'Costa', 'Reyes', 'Walsh', 'Tanaka', 'Moreau', 'Bell', 'Fischer', 'Clarke', 'Mensah', 'Diaz', 'Novak', 'Hughes']
 const COMPANIES = ['Brightloop', 'Fernway', 'Northpeak', 'Copperline', 'Helio Health', 'Atlas Robotics', 'Greenline', 'Kumo Studio', 'Solace', 'Tradewind', 'Pixelcraft', 'Baseframe']
@@ -896,19 +854,13 @@ function coerceSeedValue(f: Field, v: unknown): unknown {
   }
 }
 
-/** The collection the website shows as its catalog (menu, products, services, plans…). */
-function primaryCatalog(bp: Blueprint): Collection | undefined {
-  return bp.collections.find(c => c.publicRead && !c.publicCreate && !c.dateField)
-    ?? bp.collections.find(c => bp.modules.some(m => m.collection === c.key && m.group === 'Catalog'))
-}
-
 /**
  * Seed rows for `bp`: preset rows for collections whose key is unchanged, conformed field-by-field
  * (missing/invalid values synthesized); deterministic synthesized rows for new/renamed collections;
- * optional on-domain catalog samples applied to the primary catalog; relation values reconciled to
- * real titles of the target collection (and mentions of the old title in the same row rewritten).
+ * relation values reconciled to real titles of the target collection (and mentions of the old title in the same row rewritten).
  */
-export function conformSeed(bp: Blueprint, _preset: Blueprint, pSeed: SeedData, now = Date.now(), samples: CatalogSample[] = []): SeedData {
+export function sampleRows(bp: Blueprint, now = Date.now()): SeedData {
+  const pSeed = rawPresetSeed(presetKeyForType(bp.projectType), now)
   const clock = seedClock(now)
   const ctx = `${bp.appName} ${bp.collections.map(c => `${c.key} ${c.label}`).join(' ')}`.toLowerCase()
   const out: SeedData = {}
@@ -926,46 +878,6 @@ export function conformSeed(bp: Blueprint, _preset: Blueprint, pSeed: SeedData, 
       if (typeof row.created_at === 'string') r.created_at = row.created_at
       return r
     }), clock)
-  }
-  const cat = samples.length >= 4 ? primaryCatalog(bp) : undefined
-  const renames = new Map<string, string>() // old catalog title → new on-domain title
-  if (cat && ['text', 'longtext'].includes(cat.fields.find(f => f.key === cat.titleField)?.type ?? '')) {
-    const priceFs = cat.fields.filter(f => f.type === 'money' && /price|cost|rate|fee|amount/.test(f.key))
-    if (!priceFs.length) { const m = cat.fields.find(f => f.type === 'money'); if (m) priceFs.push(m) }
-    const catF = cat.fields.find(f => (f.type === 'enum' || f.type === 'text') && /categor|type|kind|section|course|department|collection|group|class/.test(f.key) && f.key !== cat.titleField)
-    const brandF = cat.fields.find(f => f.type === 'text' && /brand|maker|manufacturer|designer|label|vendor/.test(f.key) && f.key !== cat.titleField)
-    const descF = cat.fields.find(f => (f.type === 'longtext' || f.type === 'text') && /descr|detail|summary|about|blurb|features/.test(f.key) && f.key !== cat.titleField)
-    const base = out[cat.key]
-    const picked = samples.slice(0, 16)
-    base.forEach((row, j) => { const old = row[cat.titleField]; if (typeof old === 'string' && old) renames.set(old, str(picked[j % picked.length].name, 80)) })
-    out[cat.key] = picked.map((sample, i) => {
-      const r = { ...(base[i % Math.max(1, base.length)] ?? {}) }
-      r[cat.titleField] = str(sample.name, 80)
-      if (Number.isFinite(sample.price) && sample.price >= 0) {
-        // price, price_medium, price_large… scale up with each additional tier
-        priceFs.forEach((f, k) => { r[f.key] = k === 0 ? Math.round(sample.price * 100) / 100 : round(sample.price * (1 + 0.3 * k), 5) })
-      }
-      if (catF?.type === 'enum') { const m = fuzzyOption(catF.options, sample.category); if (m || !catF.required) r[catF.key] = m }
-      else if (catF) r[catF.key] = str(sample.category, 60)
-      if (brandF && str(sample.brand)) r[brandF.key] = str(sample.brand, 60)
-      if (descF) r[descF.key] = str(sample.description, 200)
-      for (const f of cat.fields) if (f.type === 'image') r[f.key] = `https://picsum.photos/seed/${slug(sample.name)}/640/480`
-      return r
-    })
-  }
-  if (renames.size) {
-    // kept rows that mention old catalog titles (relations, "2 × Margherita DOP") follow the new names
-    const pairs = [...renames].filter(([o]) => o.length >= 4).sort((a, b) => b[0].length - a[0].length)
-      .map(([o, n]) => [new RegExp(`(?<![\\p{L}\\p{N}])${o.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\p{L}\\p{N}])`, 'gu'), n] as const)
-    for (const c of bp.collections) {
-      if (c.key === cat?.key) continue
-      for (const r of out[c.key]) for (const f of c.fields) {
-        const v = r[f.key]
-        if (typeof v !== 'string' || !v) continue
-        if (f.type === 'relation' && f.relation === cat?.key) { if (renames.has(v)) r[f.key] = renames.get(v) }
-        else if (f.type === 'text' || f.type === 'longtext') r[f.key] = pairs.reduce((acc, [re, n]) => acc.replace(re, n), v)
-      }
-    }
   }
   // relations → titles that actually exist in the target collection
   const titles = new Map(bp.collections.map(c => [c.key, (out[c.key] ?? []).map(r => r[c.titleField]).filter((t): t is string | number => (typeof t === 'string' && t !== '') || typeof t === 'number').map(String)]))

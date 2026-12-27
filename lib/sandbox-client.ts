@@ -1,3 +1,4 @@
+import { healthFailureSummary } from './candidate-health'
 import type { ExecutionResult } from './types'
 import { sameFragmentSource } from './schema'
 
@@ -14,6 +15,12 @@ export async function killSandboxes(sbxIds: readonly (string | null | undefined)
       })
     } catch { /* Unreachable sandboxes still expire on their own timeout. */ }
   }
+}
+
+/** The preview service was not reached, which says nothing about the project itself. */
+export function isPreviewUnreachable(error: unknown): boolean {
+  const { code } = (error ?? {}) as { code?: string }
+  return code === 'PREVIEW_UNREACHABLE' || code === 'PREVIEW_TIMEOUT'
 }
 
 /** Shared by tournament previews, chat regeneration, and inspector edits. */
@@ -44,16 +51,22 @@ export async function createSandbox(
   // Identity comes from the server session; never ship the Clerk JWT or a claimed user id.
   const { accessToken: _accessToken, userID: _userID, ...body } = payload
   const deadline = AbortSignal.timeout(330_000)
+  const send = () => fetch('/api/sandbox', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+    signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
+  })
   let response: Response
   let text: string
   try {
-    response = await fetch('/api/sandbox', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-      signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
-    })
+    response = await send()
     text = await response.text()
+    // The connection to the preview service dropped and the server cleaned up: build it once more.
+    if (response.status === 503 && text.includes('"PREVIEW_UNREACHABLE"')) {
+      response = await send()
+      text = await response.text()
+    }
   } catch (error) {
     if (deadline.aborted && !signal?.aborted) throw new Error('Preview preparation timed out. Your source is saved; retry the preview.')
     throw error
@@ -65,14 +78,14 @@ export async function createSandbox(
     throw new Error(response.ok ? 'The preview returned an invalid response.' : text.slice(0, 300) || `Preview failed (${response.status}).`)
   }
   if (!response.ok) {
-    const error = result as unknown as { error?: string; message?: string }
-    throw new Error(error.error || error.message || `Preview failed (${response.status}).`)
+    const error = result as unknown as { error?: string; message?: string; code?: string }
+    throw Object.assign(new Error(error.error || error.message || `Preview failed (${response.status}).`), { code: error.code })
   }
   if (!result || typeof result.sbxId !== 'string' || typeof result.template !== 'string') {
     throw new Error('The preview could not be created. Please retry.')
   }
   if ('health' in result && result.health?.state === 'FAILED') {
-    throw new Error(result.health.log.slice(-3).join('\n') || 'The generated app failed its checks.')
+    throw new Error(healthFailureSummary(result.health.log) || 'The generated app failed its checks.')
   }
   if ('url' in result && result.health?.state === 'UNVERIFIED' && !result.health.log.some((line) =>
     line.includes('[EvoStack][HTTP] PASS') || line.includes('[EvoStack][PREVIEW] Saved sandbox reconnected; HTTP responded.'),

@@ -209,13 +209,23 @@ function EnumSelect({ field, value, onChange, id, invalid, disabled }: FieldInpu
 }
 
 function RelationSelect({ field, value, onChange, id, invalid, disabled, projectId, blueprint }: FieldInputProps) {
-  const opts = useRelationOptions(projectId, blueprint, field.relation)
+  const { opts, failed, retry } = useRelationOptions(projectId, blueprint, field.relation)
   const target = blueprint?.collections.find((c) => c.key === field.relation)
   const raw = str(value)
   const list = opts ?? []
   // Values may reference the target by title (seeds / website forms) — match on label too.
   const current = list.find((o) => o.id === raw)?.id ?? list.find((o) => o.label === raw)?.id ?? raw
   const withCurrent = current && !list.some((o) => o.id === current) ? [{ id: current, label: current }, ...list] : list
+  if (failed && opts === null) {
+    return (
+      <div role="alert" className="flex h-9 items-center justify-between gap-2 rounded-md border border-destructive/40 px-3 text-[13px] text-muted-foreground">
+        <span className="truncate">{(target?.label ?? 'Options')} could not be loaded</span>
+        <button type="button" onClick={retry} className="shrink-0 font-medium text-foreground underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+          Try again
+        </button>
+      </div>
+    )
+  }
   return (
     <Select
       value={current || (field.required ? '' : NONE)}

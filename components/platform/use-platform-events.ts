@@ -34,9 +34,10 @@ function isEvent(x: unknown): x is PlatformEvent {
  */
 export function usePlatformEvents(
   projectId: string | null | undefined,
-  opts: { onEvent?: (e: PlatformEvent) => void; enabled?: boolean } = {},
+  opts: { onEvent?: (e: PlatformEvent) => void; enabled?: boolean; /** Change it to read the history again. */ version?: number } = {},
 ): PlatformEventsState {
   const enabled = opts.enabled !== false && !!projectId
+  const version = opts.version ?? 0
   const onEventRef = useRef(opts.onEvent)
   useEffect(() => {
     onEventRef.current = opts.onEvent
@@ -63,6 +64,7 @@ export function usePlatformEvents(
     let pollTimer: ReturnType<typeof setInterval> | null = null
     let polling = false
     let sseOpen = false
+    let startOver = version > 0 // the history is read again: what was shown before is replaced
 
     const setMode = (mode: RealtimeMode) =>
       setState((s) => (s.mode === mode && s.connected === (mode === 'live') ? s : { ...s, mode, connected: mode === 'live' }))
@@ -75,12 +77,14 @@ export function usePlatformEvents(
         seen.add(e.id)
         if (e.id > lastId) lastId = e.id
       }
+      const replace = startOver
+      startOver = false
       setState((s) => {
         const byId = new Map<number, PlatformEvent>()
-        for (const e of s.events) byId.set(e.id, e)
+        if (!replace) for (const e of s.events) byId.set(e.id, e)
         for (const e of fresh) byId.set(e.id, e)
         const events = [...byId.values()].sort((a, b) => a.id - b.id).slice(-MAX_EVENTS)
-        const lastEventByCollection = { ...s.lastEventByCollection }
+        const lastEventByCollection = replace ? {} : { ...s.lastEventByCollection }
         for (const e of fresh) if (e.collection) lastEventByCollection[e.collection] = e
         return { ...s, events, lastEventByCollection }
       })
@@ -166,7 +170,7 @@ export function usePlatformEvents(
       }
     }
 
-    // Seed history, then go live. SSE connects in parallel; ids dedupe any overlap.
+    // Load history, then go live. SSE connects in parallel; ids dedupe any overlap.
     fetchSince(0, 100)
       .then((evs) => ingest(evs, false))
       .catch(() => {})
@@ -192,7 +196,7 @@ export function usePlatformEvents(
       if (reconnectTimer) clearTimeout(reconnectTimer)
       stopPolling()
     }
-  }, [enabled, projectId])
+  }, [enabled, projectId, version])
 
   return state
 }

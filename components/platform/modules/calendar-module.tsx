@@ -13,6 +13,7 @@ import {
   ErrorState,
   formatTime,
   humanize,
+  ListSwitchContext,
   type ListResponse,
   type Loaded,
   ModuleHeader,
@@ -227,7 +228,7 @@ function CalendarBoard({ projectId, collection, blueprint, refreshKey, dateField
   }
   const onSaved = (r: RecordRow) => {
     mark(r.id)
-    setRows((rs) => (rs ? (rs.some((x) => x.id === r.id) ? rs.map((x) => (x.id === r.id ? r : x)) : [...rs, r]) : rs))
+    setRows((rs) => (rs ? (rs.some((x) => x.id === r.id) ? rs.map((x) => (x.id === r.id ? { ...x, ...r } : x)) : [...rs, r]) : rs))
     setTick((t) => t + 1)
   }
   const onDeleted = (id: string) => {
@@ -237,6 +238,7 @@ function CalendarBoard({ projectId, collection, blueprint, refreshKey, dateField
 
   const days = range ? Array.from({ length: view === 'week' ? 7 : 42 }, (_, i) => addDays(range.start, i)) : []
   const today = new Date(now)
+  const listSwitch = React.useContext(ListSwitchContext)
   const visibleCount = days.reduce((n, d) => n + (byDay.get(toDateKey(d))?.length ?? 0), 0)
 
   return (
@@ -293,6 +295,19 @@ function CalendarBoard({ projectId, collection, blueprint, refreshKey, dateField
         </div>
       </div>
 
+      {rows && !loading && visibleCount === 0 && !!total && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border bg-card px-3 py-2 text-[13px] text-foreground" role="status">
+          <span>
+            Nothing dated this {view}. {total.toLocaleString()} {(total === 1 ? collection.singular : collection.label).toLowerCase()} saved for other dates or without a date.
+          </span>
+          {listSwitch && (
+            <Button variant="outline" size="sm" className="h-7" onClick={() => listSwitch.setList(true)}>
+              Show all
+            </Button>
+          )}
+        </div>
+      )}
+
       <div className="relative overflow-hidden rounded-xl border bg-card shadow-[0_1px_2px_rgba(0,0,0,0.04)]">
         {error && !rows ? (
           <ErrorState error={error} label={collection.label.toLowerCase()} onRetry={() => setTick((t) => t + 1)} />
@@ -346,14 +361,14 @@ function DayHeader({ days, today, byDay, gutter }: { days: Date[]; today: Date; 
         const isToday = sameDay(d, today)
         const n = byDay.get(toDateKey(d))?.length ?? 0
         return (
-          <div key={d.getTime()} className="flex items-center gap-1.5 border-r px-2.5 py-2 last:border-r-0">
+          <div key={d.getTime()} className="flex flex-col items-center gap-0.5 border-r px-1 py-2 last:border-r-0 sm:flex-row sm:gap-1.5 sm:px-2.5">
             <span className={cn('font-mono text-[10.5px] uppercase tracking-[0.08em]', isToday ? 'text-foreground' : 'text-muted-foreground')}>
               {d.toLocaleDateString(undefined, { weekday: 'short' })}
             </span>
             <span className={cn('grid h-6 min-w-6 place-items-center rounded-full px-1.5 text-[13px] font-semibold tabular', isToday ? 'bg-brand text-brand-foreground' : 'text-foreground')}>
               {d.getDate()}
             </span>
-            {n > 0 && <span className="ml-auto rounded bg-muted px-1 font-mono text-[10px] tabular text-muted-foreground">{n}</span>}
+            {n > 0 && <span className="rounded bg-muted px-1 font-mono text-[10px] tabular text-muted-foreground sm:ml-auto">{n}</span>}
           </div>
         )
       })}

@@ -2,17 +2,20 @@
 
 import { ActivityList } from './activity-feed'
 import { AreaChart, DonutChart, Sparkline, formatValue, type ValueFormat } from './charts'
+import { apiFetch } from './modules/shared'
 import { PlatformIcon } from './platform-icon'
+import { Button } from '@/components/ui/button'
 import { Skeleton } from '@/components/ui/skeleton'
 import type { Blueprint, ChartSeries, Collection, MetricValue, MetricsResponse, PlatformEvent } from '@/lib/platform/types'
 import { cn } from '@/lib/utils'
-import { ArrowDownRight, ArrowRight, ArrowUpRight, Globe, Loader2, Minus, Plus, Sparkles } from 'lucide-react'
+import { ArrowDownRight, ArrowRight, ArrowUpRight, Globe, Loader2, FlaskConical, Minus, Plus, RotateCw } from 'lucide-react'
 import { useEffect, useMemo, useState } from 'react'
 
 /* ───────────────────────── metrics fetching (shared with analytics) ───────────────────────── */
 export function useMetrics(projectId: string, refreshKey: number) {
   const [data, setData] = useState<MetricsResponse | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const [attempt, setAttempt] = useState(0)
   useEffect(() => {
     let alive = true
     const t = setTimeout(
@@ -35,8 +38,19 @@ export function useMetrics(projectId: string, refreshKey: number) {
       alive = false
       clearTimeout(t)
     }
-  }, [projectId, refreshKey])
-  return { data, error, loading: !data && !error }
+  }, [projectId, refreshKey, attempt])
+  return { data, error, loading: !data && !error, retry: () => setAttempt((n) => n + 1) }
+}
+
+export function MetricsError({ message, stale, onRetry }: { message: string; stale: boolean; onRetry: () => void }) {
+  return (
+    <div role="alert" className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-destructive/30 bg-destructive/[0.06] px-3 py-2 text-xs text-foreground">
+      <span>{stale ? `Figures could not be updated and may be out of date. ${message}` : `Figures could not be loaded. ${message}`}</span>
+      <button type="button" onClick={onRetry} className="inline-flex items-center gap-1 rounded-md px-2 py-1 font-medium hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+        <RotateCw className="h-3 w-3" aria-hidden /> Try again
+      </button>
+    </div>
+  )
 }
 
 /** What a KPI tile can honestly show besides its value. */
@@ -111,8 +125,11 @@ export function KpiCard({ metric, context, index = 0 }: { metric: MetricValue; c
       <div className="mt-2 text-[26px] font-semibold leading-none tracking-tight text-foreground">
         {formatValue(metric.value, metric.format as ValueFormat)}
       </div>
+      {metric.basis && <p className="mt-1.5 truncate text-[11px] text-muted-foreground" title={metric.basis}>{metric.basis}</p>}
       <div className="mt-3 flex min-h-[28px] items-end justify-between gap-3">
-        {context?.kind === 'trend' ? (
+        {context?.kind === 'trend' && !context.spark.some((y) => y > 0) && metric.value === 0 ? (
+          <span className="pb-0.5 text-[11px] text-muted-foreground">No data yet</span>
+        ) : context?.kind === 'trend' ? (
           <>
             <span className="inline-flex items-center gap-1 pb-0.5 text-[11px]">
               <span
@@ -142,8 +159,8 @@ export function KpiCard({ metric, context, index = 0 }: { metric: MetricValue; c
           </div>
         ) : (
           <span className="inline-flex items-center gap-1.5 pb-0.5 text-[11px] text-muted-foreground/80">
-            {context?.kind === 'caption' && <span className="h-1.5 w-1.5 rounded-full bg-brand/70" aria-hidden />}
-            {context?.kind === 'caption' ? context.text : 'All time'}
+            {context?.kind === 'caption' && !metric.basis && <span className="h-1.5 w-1.5 rounded-full bg-brand/70" aria-hidden />}
+            {metric.basis ? 'All time' : context?.kind === 'caption' ? context.text : 'All time'}
           </span>
         )}
       </div>
@@ -191,62 +208,6 @@ export function Panel({
   )
 }
 
-/* ───────────────────────── sample submission (demo the live pipeline) ───────────────────────── */
-const NAMES = ['Maya Chen', 'Leo Martins', 'Ava Patel', 'Noah Kim', 'Zoe Laurent', 'Omar Haddad', 'Iris Novak', 'Kai Tanaka']
-export function sampleRecord(col: Collection): Record<string, unknown> {
-  const name = NAMES[Math.floor(Math.random() * NAMES.length)]
-  const day = (offset: number) => new Date(Date.now() + offset * 86_400_000)
-  const out: Record<string, unknown> = {}
-  const writable = col.fields.filter((f) => f.publicWritable)
-  for (const f of writable.length ? writable : col.fields) {
-    const k = f.key
-    switch (f.type) {
-      case 'text':
-        out[k] = /^size$|_size$/.test(k) ? `US ${8 + Math.floor(Math.random() * 5)}` : /city/.test(k) ? 'Brooklyn' : /name|customer|guest|client|contact|full/.test(k) ? name : /title|subject/.test(k) ? `${col.singular} from website` : /company|org/.test(k) ? 'Northwind Studio' : `${name.split(' ')[0]}'s ${col.singular.toLowerCase()}`
-        break
-      case 'longtext':
-        out[k] = /address/.test(k) ? '221 Kent Ave, Brooklyn, NY 11249' : /note|message|comment/.test(k) ? 'Submitted from the live website preview.' : ''
-        break
-      case 'email':
-        out[k] = `${name.split(' ')[0].toLowerCase()}@example.com`
-        break
-      case 'phone':
-        out[k] = '+1 415 555 0142'
-        break
-      case 'url':
-        out[k] = 'https://example.com'
-        break
-      case 'number':
-        out[k] = /guest|party|people|seat|qty|quantity/.test(k) ? 2 + Math.floor(Math.random() * 4) : 1 + Math.floor(Math.random() * 3)
-        break
-      case 'money':
-        out[k] = Math.round((24 + Math.random() * 180) * 100) / 100
-        break
-      case 'boolean':
-        out[k] = false
-        break
-      case 'date':
-        out[k] = day(1 + Math.floor(Math.random() * 6)).toISOString().slice(0, 10)
-        break
-      case 'datetime': {
-        const d = day(1 + Math.floor(Math.random() * 6))
-        d.setHours(18 + Math.floor(Math.random() * 3), 0, 0, 0)
-        out[k] = d.toISOString()
-        break
-      }
-      case 'enum':
-        if (f.options.length) out[k] = f.options[0]
-        break
-      case 'tags':
-        out[k] = ['website']
-        break
-      default:
-        break // relation / image: leave to server defaults
-    }
-  }
-  return out
-}
-
 /* ───────────────────────── Overview ───────────────────────── */
 export function Overview({
   projectId,
@@ -258,6 +219,9 @@ export function Overview({
   onOpenCollection,
   onOpenModule,
   onQuickCreate,
+  onLoadSamples,
+  onSamplesChanged,
+  samplesBusy,
   notify,
 }: {
   projectId: string
@@ -269,10 +233,13 @@ export function Overview({
   onOpenCollection: (collection: string) => void
   onOpenModule: (kind: 'activity' | 'analytics') => void
   onQuickCreate: (collection: string) => void
+  onLoadSamples: () => void
+  onSamplesChanged: () => void
+  samplesBusy: boolean
   notify: (t: { title: string; description?: string; tone?: 'success' | 'error' | 'info' }) => void
 }) {
-  const { data, error, loading } = useMetrics(projectId, refreshKey)
-  const [simulating, setSimulating] = useState<string | null>(null)
+  const { data, error, loading, retry } = useMetrics(projectId, refreshKey)
+  const [testing, setTesting] = useState<string | null>(null)
 
   const timeseries = useMemo(() => {
     const ts = data?.charts.filter((c) => c.kind === 'timeseries') ?? []
@@ -292,49 +259,47 @@ export function Overview({
   const quickCols = (publicCols.length ? publicCols : blueprint.collections).slice(0, 4)
   const metrics = (data?.metrics ?? []).slice(0, 4)
 
-  const simulate = async (col: Collection) => {
-    setSimulating(col.key)
+  const total = Object.values(counts).reduce((sum, n) => sum + n, 0)
+
+  /** One labelled entry through the website's own path: validation, database, workflows, live feed. */
+  const sendTest = async (col: Collection) => {
+    setTesting(col.key)
     try {
-      const data = sampleRecord(col)
-      // Reference real related records (e.g. an order → an existing product) so workflows that
-      // adjust stock or look up prices behave exactly as they would for a real website order.
-      for (const f of col.fields.filter((x) => x.type === 'relation' && x.relation && (x.publicWritable || x.required))) {
-        const target = blueprint.collections.find((c) => c.key === f.relation)
-        if (!target) continue
-        const r = await fetch(`/api/p/${encodeURIComponent(projectId)}/records/${encodeURIComponent(target.key)}?limit=25`, { cache: 'no-store' })
-        const rows = r.ok ? (((await r.json()) as { rows?: Record<string, unknown>[] }).rows ?? []) : []
-        const pick = rows[Math.floor(Math.random() * rows.length)]
-        if (!pick) continue
-        data[f.key] = pick.id
-        const priceField = target.fields.find((x) => x.type === 'money' && /price|amount|rate|fee|cost/.test(x.key)) ?? target.fields.find((x) => x.type === 'money')
-        const price = priceField ? Number(pick[priceField.key]) : NaN
-        const qtyKey = col.fields.find((x) => x.type === 'number' && /qty|quantity/.test(x.key))?.key
-        const qty = 1
-        if (qtyKey) data[qtyKey] = qty
-        const totalKey = col.fields.find((x) => x.type === 'money' && /total|amount|price|value/.test(x.key))?.key
-        if (totalKey && Number.isFinite(price) && price > 0) data[totalKey] = Math.round(price * qty * 100) / 100
-        const itemsKey = col.fields.find((x) => x.type === 'longtext' && /item|line|product/.test(x.key))?.key
-        const name = pick[target.titleField]
-        if (itemsKey && typeof name === 'string') data[itemsKey] = `${qty} × ${name}`
-      }
-      const res = await fetch(`/api/p/${encodeURIComponent(projectId)}/records/${encodeURIComponent(col.key)}`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json', 'x-evo-source': 'website' },
-        body: JSON.stringify({ data }),
-      })
-      if (!res.ok) {
-        const body = (await res.json().catch(() => ({}))) as { error?: string; message?: string }
-        throw new Error(body.message || body.error || `Request failed (${res.status})`)
-      }
+      await apiFetch(`/api/p/${encodeURIComponent(projectId)}/sample`, { method: 'POST', json: { test: col.key } })
+      onSamplesChanged()
     } catch (e) {
       notify({ tone: 'error', title: `Couldn't send test ${col.singular.toLowerCase()}`, description: e instanceof Error ? e.message : undefined })
     } finally {
-      setSimulating(null)
+      setTesting(null)
     }
   }
 
   return (
     <div className="mx-auto w-full max-w-[1400px] space-y-4">
+      {total === 0 && (
+        <section className="flex flex-col gap-4 rounded-xl border border-dashed border-border bg-card p-5 sm:flex-row sm:items-center sm:justify-between">
+          <div className="min-w-0">
+            <h2 className="text-sm font-medium text-foreground">Your database is empty and ready</h2>
+            <p className="mt-1 max-w-2xl text-[13px] leading-relaxed text-muted-foreground">
+              {publicCols.length
+                ? `Submit a form on your website and it appears here. The figures below count only records that are really stored.`
+                : 'Create your first record to get started. The figures below count only records that are really stored.'}
+            </p>
+          </div>
+          <div className="flex shrink-0 flex-wrap gap-2">
+            {quickCols[0] && (
+              <Button size="sm" className="gap-1.5" onClick={() => onQuickCreate(quickCols[0].key)}>
+                <Plus className="h-3.5 w-3.5" aria-hidden /> New {quickCols[0].singular.toLowerCase()}
+              </Button>
+            )}
+            <Button size="sm" variant="outline" className="gap-1.5" disabled={samplesBusy} onClick={onLoadSamples}>
+              {samplesBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden /> : <FlaskConical className="h-3.5 w-3.5" aria-hidden />}
+              Load sample data
+            </Button>
+          </div>
+        </section>
+      )}
+
       {/* KPIs */}
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
         {loading
@@ -350,11 +315,7 @@ export function Overview({
                 />
               ))}
       </div>
-      {error && !data && (
-        <p className="rounded-lg border border-dashed border-border px-3 py-2 text-xs text-muted-foreground">
-          Live metrics are warming up ({error}). Counts below are still accurate.
-        </p>
-      )}
+      {error && <MetricsError message={error} stale={!!data} onRetry={retry} />}
 
       {/* Charts */}
       <div className="grid grid-cols-1 gap-3 lg:grid-cols-3">
@@ -445,22 +406,22 @@ export function Overview({
                 <span className="flex h-6 w-6 items-center justify-center rounded-md bg-brand-accent/15 text-brand-accent">
                   <Globe className="h-3.5 w-3.5" aria-hidden />
                 </span>
-                <h3 className="text-sm font-medium text-foreground">Test the live pipeline</h3>
+                <h3 className="text-sm font-medium text-foreground">Send a test submission</h3>
               </div>
               <p className="mt-1.5 text-xs leading-relaxed text-muted-foreground">
-                Send a submission exactly as your website would. It lands in the database, runs workflows and streams back here.
+                Sends one entry the way your website does. It is named “Test customer”, counted as sample data, and removed with it.
               </p>
               <div className="mt-3 flex flex-wrap gap-1.5">
                 {publicCols.slice(0, 3).map((c) => (
                   <button
                     key={c.key}
                     type="button"
-                    disabled={simulating !== null}
-                    onClick={() => simulate(c)}
+                    disabled={testing !== null}
+                    onClick={() => sendTest(c)}
                     className="inline-flex h-7 items-center gap-1.5 rounded-md border border-brand-accent/30 bg-background/60 px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-brand-accent/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
                   >
-                    {simulating === c.key ? <Loader2 className="h-3 w-3 animate-spin" /> : <Sparkles className="h-3 w-3 text-brand-accent" />}
-                    Website {c.singular.toLowerCase()}
+                    {testing === c.key ? <Loader2 className="h-3 w-3 animate-spin" /> : <FlaskConical className="h-3 w-3 text-brand-accent" />}
+                    Test {c.singular.toLowerCase()}
                   </button>
                 ))}
               </div>

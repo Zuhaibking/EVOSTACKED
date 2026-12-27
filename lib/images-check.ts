@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
 import {
   extractImageQueries,
+  imageTheme,
+  isRelevantPhoto,
   isSafeImageUrl,
   rankCandidates,
   resolveImages,
@@ -10,6 +12,7 @@ import {
   validateImageBytes,
 } from './images'
 import type { ImageCandidate } from './images-shared'
+import { withPhotoMap } from './photo-map'
 import { parseCleveland } from './images-cleveland'
 import { parseMetObject, parseMetSearch } from './images-met'
 import { parseOpenverse } from './images-openverse'
@@ -22,6 +25,28 @@ const src = `
 <div style={{ backgroundImage: 'url("evo-image://modern architecture building facade")' }} />
 div { background-image: url('evo-image://modern architecture building facade'); }
 `
+
+// Photo queries kept in data are drawn at runtime: they need a lookup, or every such <img> is dropped.
+{
+  const data = { file_path: 'data/homes.ts', file_content: "export const homes = [{ name: 'A', photos: ['forest cottage', \"potter's studio\"] }, { name: 'B', photos: ['river house', '/local.jpg'] }]" }
+  const list = { file_path: 'components/Homes.tsx', file_content: 'export const Homes = () => homes.map((home) => <Photo key={home.name} query={home.photos[0]} />)' }
+  const photo = { file_path: 'components/Photo.tsx', file_content: "export const Photo = ({ query }: { query: string }) => <div style={{ backgroundImage: `url(evo-image://${query})` }}><img src={`evo-image://${query}`} alt={query} /></div>" }
+  const mapped = withPhotoMap([data, list, photo])
+  assert.equal(mapped.length, 4)
+  assert.deepEqual(extractImageQueries(mapped[3].file_content), ['forest cottage', 'potter s studio', 'river house'])
+  assert.match(mapped[2].file_content, /^import \{ photoFor \} from '\.\.\/lib\/photo-for';/)
+  assert.match(mapped[2].file_content, /src=\{photoFor\(query\)\} alt=\{query\}/)
+  assert.match(mapped[2].file_content, /url\(\$\{photoFor\(query\)\}\)/)
+  assert.equal(mapped[0], data, 'The data itself is not touched')
+  assert.deepEqual(withPhotoMap(mapped), mapped, 'Running it again changes nothing')
+  // An edit adds a home: found photos stay, the new one is looked up.
+  const found = mapped.map((file) => file.file_path === 'lib/photo-for.ts' ? { ...file, file_content: rewriteImageRefs(file.file_content, new Map([['forest cottage', '/evo-images/a.jpg'], ['potter s studio', '/evo-images/b.jpg'], ['river house', '/evo-images/c.jpg']])) } : file)
+  const edited = withPhotoMap(found.map((file) => file.file_path === data.file_path ? { ...file, file_content: file.file_content.replace('/local.jpg', 'hill villa') } : file))
+  assert.match(edited[3].file_content, /"forest cottage": "\/evo-images\/a\.jpg"/)
+  assert.deepEqual(extractImageQueries(edited[3].file_content), ['hill villa'])
+  const plain = [{ file_path: 'pages/index.tsx', file_content: '<img src="evo-image://Goa beach" />' }]
+  assert.equal(withPhotoMap(plain), plain)
+}
 
 const queries = extractImageQueries(src)
 assert.deepEqual(queries, [
@@ -448,8 +473,28 @@ async function checkPhotoBudget() {
 }
 
 void checkPhotoBudget()
+  .then(() => checkRelevance())
   .then(() => checkQueryConcurrency())
   .catch(error => { console.error(error); process.exitCode = 1 })
+
+function checkRelevance() {
+  const queries = ['Costa Rica Tarrazu coffee bag', 'Sumatra Kerinci dark coffee bag', 'fresh coffee beans', 'portrait of smiling woman']
+  assert.equal(imageTheme(queries), 'coffee')
+  assert.equal(imageTheme(['red car', 'blue house', 'green tree']), null)
+  const photo = (title: string, extra = {}) => ({ title, url: 'https://images.example.com/a.jpg', ...extra }) as Parameters<typeof isRelevantPhoto>[0]
+  assert.ok(!isRelevantPhoto(photo('Pteroglossus torquatus Costa Rica'), queries[0], 'coffee'), 'A toucan is not coffee')
+  assert.ok(!isRelevantPhoto(photo('Cantao ocellatus in Kerinci Seblat National Park'), queries[1], 'coffee'), 'A beetle is not coffee')
+  assert.ok(!isRelevantPhoto(photo('Porto Rico', { description: 'A book that mentions coffee' }), queries[2], 'coffee'), 'A mention in the description is not enough')
+  assert.ok(!isRelevantPhoto(photo("Burten's Coffee Follies v03n01 (1924)"), queries[2], 'coffee'), 'Scanned magazines are not photos')
+  assert.ok(isRelevantPhoto(photo('Coffee bean close-up'), queries[2], 'coffee'))
+  assert.ok(isRelevantPhoto(photo('Portrait of a smiling girl'), queries[3], 'coffee') && !isRelevantPhoto(photo('Portrait of a horse'), queries[3], 'coffee'))
+  assert.equal(imageTheme(['Indian chef kitchen', 'Indian dining room', 'Indian thali meal']), null, 'A nationality is not a subject')
+  assert.ok(!isRelevantPhoto(photo('Mount Hood from Warm Springs Indian Reservation'), 'modern Indian restaurant interior', null))
+  assert.ok(!isRelevantPhoto(photo('Portrait of an Indian woman, 1898'), 'Indian woman chef portrait', null))
+  assert.ok(!isRelevantPhoto(photo('Fragment of Middle Iron Age ceramic'), 'ceramic mug', 'ceramic'), 'Finds are not products')
+  assert.ok(isRelevantPhoto(photo('Indian thali meal'), 'Indian thali meal', null))
+  console.log('images-check relevance ok: site subject required, scans rejected')
+}
 
 async function checkQueryConcurrency() {
   const originalFetch = globalThis.fetch
@@ -475,7 +520,7 @@ async function checkQueryConcurrency() {
       const href = String(url)
       if (href.includes('api.openverse.org')) {
         return Response.json({
-          results: [{ title: 'shared subject', url: 'https://images.example.com/shared.jpg', mature: false, width: 1200, height: 800 }],
+          results: [{ title: 'alpha courtyard, beta harbor, gamma mountain, delta forest', url: 'https://images.example.com/shared.jpg', mature: false, width: 1200, height: 800 }],
         })
       }
       if (href === 'https://images.example.com/shared.jpg') {

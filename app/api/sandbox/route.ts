@@ -1,4 +1,8 @@
-import { injectInspectBridge } from '@/lib/inspect-bridge'
+import { injectInspectBridge, writePlatformConfig } from '@/lib/inspect-bridge'
+import { getMeta, syncWebsiteForms } from '@/lib/platform/db'
+import { formatFiles } from '@/lib/format-source'
+import { extractFormHints } from '@/lib/platform/forms'
+import { platformConfig, requestOrigin } from '@/lib/platform/site-config'
 import {
   detectPackageManager,
   extraNpmPackages,
@@ -12,6 +16,10 @@ import {
   type WrittenFile,
 } from '@/lib/fragment-files'
 import { IMAGE_DIR, IMAGE_PUBLIC, resolveImages } from '@/lib/images'
+import { isAuthError } from '@/lib/ai-provider'
+import { identityGuard } from '@/lib/art-direction'
+import { modelAttempts, providerErrorText } from '@/lib/model-fallback'
+import { addUsage, describeUsage } from '@/lib/model-usage'
 import { getModelClient, LLMModel, LLMModelConfig } from '@/lib/models'
 import { FragmentSchema, fragmentSchema } from '@/lib/schema'
 import {
@@ -142,7 +150,10 @@ export async function POST(req: Request) {
         return Response.json({ error: 'The saved preview template does not match this project.' }, { status: 409 })
       }
       const resumed = await WebSandbox.connect(cachedWeb.sbxId, { timeoutMs: sandboxTimeout, requestTimeoutMs: 10_000 })
-      try { await injectInspectBridge(resumed) } catch { console.warn('[EvoStack][PREVIEW] Could not update the preview helper.') }
+      try {
+        await injectInspectBridge(resumed)
+        await connectBackend(resumed, sourceFiles)
+      } catch { console.warn('[EvoStack][PREVIEW] Could not update the preview helper.') }
       const url = `https://${resumed.getHost(resolveSandboxPort(sandboxTemplate))}`
       const preview = await probePreview(url)
       if (!preview.ok) return Response.json({ error: 'The saved preview is temporarily unavailable. Please retry.' }, { status: 503 })
@@ -197,6 +208,9 @@ export async function POST(req: Request) {
     }
   }
 
+  // Everything below starts a new preview from this source, so an edit leaves readable code behind too.
+  sourceFiles = await formatFiles(sourceFiles)
+
   // Auth/reconnect failures return above; only fresh web creation shares a paid job.
   if (sandboxTemplate === 'code-interpreter-v1') return createPreview(req.signal)
   prunePreviewCreations()
@@ -229,6 +243,18 @@ export async function POST(req: Request) {
   }).catch((error) => { if (previewCreations.get(key) === job) previewCreations.delete(key); throw error })
   return (await waitForJob(job, req.signal)).clone()
 
+  /**
+   * An edit or a reopened project gets a new sandbox. If its backend is already launched, connect the
+   * new preview to it, and give forms added by the edit somewhere to save to.
+   */
+  async function connectBackend(sbx: Pick<Sandbox, 'files'>, files: WrittenFile[]) {
+    const meta = typeof projectID === 'string' ? getMeta(projectID) : null
+    if (!meta || meta.ownerId !== ownerID) return
+    const added = syncWebsiteForms(meta.projectId, extractFormHints(files))
+    if (added.length) console.log(`[platform] ${meta.projectId}: website forms changed, added ${added.join(', ')}`)
+    await writePlatformConfig(sbx, platformConfig(getMeta(meta.projectId) ?? meta, requestOrigin(req)))
+  }
+
   /** Every failure, timeout or cancellation kills the sandbox it created; only a usable preview survives. */
   async function createPreview(cancelSignal: AbortSignal) {
     const controller = new AbortController()
@@ -250,6 +276,14 @@ export async function POST(req: Request) {
       }
       if (error instanceof Error && error.name === 'PreviewCanceledError') {
         return Response.json({ error: error.message, code: 'PREVIEW_CANCELED' }, { status: 499 })
+      }
+      // A request to the sandbox that timed out surfaces as a DOMException. Left to escape it became a
+      // bare "Preview failed (500)" (and Next's dev logger crashes on DOMException's read-only message).
+      if (error instanceof DOMException && (error.name === 'TimeoutError' || error.name === 'AbortError')) {
+        return Response.json({ error: 'The preview sandbox stopped responding while it was being prepared. Your source is saved; retry the preview.', code: 'PREVIEW_TIMEOUT' }, { status: 504 })
+      }
+      if (isConnectFailure(error)) {
+        return Response.json({ error: 'Could not reach the preview service. Your source is saved; check the connection and retry the preview.', code: 'PREVIEW_UNREACHABLE' }, { status: 503 })
       }
       throw error
     } finally {
@@ -287,18 +321,24 @@ export async function POST(req: Request) {
   }
   const createdAt = Date.now()
   provisioningStarted = true
-  const creating: Promise<Sandbox> = sandboxTemplate === 'code-interpreter-v1'
+  const create = (): Promise<Sandbox> => sandboxTemplate === 'code-interpreter-v1'
     ? InterpreterSandbox.create(sandboxTemplate, options)
     : WebSandbox.create(sandboxTemplate, {
         ...options,
         lifecycle: { onTimeout: 'pause', autoResume: true },
       })
+  // A connection that never opened created nothing, so trying again cannot leak a sandbox.
+  const creating: Promise<Sandbox> = create().catch((error) => {
+    if (!isConnectFailure(error) || signal.aborted) throw error
+    console.warn('[EvoStack][SANDBOX] connection failed, retrying once')
+    return create()
+  })
   void creating.then((sbx) => {
     createdSandboxId = sbx.sandboxId
     if (signal.aborted) discardSandbox('request ended before creation finished')
   }, () => {})
   const sandboxTask = withSignal<Sandbox>(creating, signal)
-  const imageTask = withSignal(resolveImages(sourceFiles, signal), signal)
+  const imageTask = withSignal(resolveImages(sourceFiles, signal, typeof projectID === 'string' ? { project: projectID, candidate: typeof candidateID === 'string' ? candidateID : 'primary' } : undefined), signal)
   let created: Sandbox
   let imaged: Awaited<ReturnType<typeof resolveImages>>
   try {
@@ -332,7 +372,7 @@ export async function POST(req: Request) {
   if (healNext) {
     let typecheckPassed = false
     let probedFiles: WrittenFile[] | null = null
-    if (imaged.binaries.length) await sbx.files.write(imaged.binaries.map(bin => ({ path: bin.file_path, data: bin.data })))
+    await writePhotos(sbx, imaged.binaries, signal)
     const present = await readInstalledPackages(sbx)
     const previewUrl = `https://${sbx.getHost(resolveSandboxPort(sandboxTemplate))}`
     const healed = await healCandidate({
@@ -363,7 +403,7 @@ export async function POST(req: Request) {
         }
         return probePreview(previewUrl, signal)
       },
-      llmRepair: (ctx) => repairWithModel(model, config, ctx, signal),
+      llmRepair: (ctx) => repairWithModel(model, config, ctx, signal, identityGuard(candidateID)),
     })
     health = healed.health
     if (typecheckPassed) {
@@ -391,7 +431,7 @@ export async function POST(req: Request) {
       })
     }
     await writeFiles(sbx, files)
-    if (imaged.binaries.length) await sbx.files.write(imaged.binaries.map(bin => ({ path: bin.file_path, data: bin.data })))
+    await writePhotos(sbx, imaged.binaries, signal)
   }
 
   // Static HTML has no Next/Vue server. Mount it inside the running template
@@ -421,6 +461,7 @@ export async function POST(req: Request) {
   if (sandboxTemplate !== 'code-interpreter-v1') {
     try {
       await injectInspectBridge(sbx)
+      await connectBackend(sbx, files)
     } catch (e) {
       console.warn('inspect bridge inject failed', e)
     }
@@ -456,6 +497,11 @@ export async function POST(req: Request) {
     } as ExecutionResultWeb),
   )
   }
+}
+
+function isConnectFailure(error: unknown) {
+  const cause = (error as { cause?: { code?: string } } | null)?.cause
+  return ['UND_ERR_CONNECT_TIMEOUT', 'ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN'].includes(cause?.code ?? '')
 }
 
 function previewTimeout(message: string) {
@@ -612,6 +658,32 @@ function sameWrittenFiles(current: readonly WrittenFile[] | null, next: readonly
   return current.every((file, index) => file.file_path === next[index].file_path && file.file_content === next[index].file_content)
 }
 
+/**
+ * Photos are optional and can be large (a gallery is tens of megabytes). They used to go up in a
+ * single request with the 60 s request limit; on a slow uplink that request timed out and the
+ * whole preview — for every candidate of an image-heavy site — failed with a bare 500. Each photo
+ * now has its own request, and one that cannot be uploaded costs only that photo.
+ */
+async function writePhotos(sbx: Sandbox, photos: { file_path: string; data: ArrayBuffer }[], signal: AbortSignal) {
+  let next = 0
+  let failed = 0
+  const upload = async () => {
+    while (next < photos.length) {
+      const photo = photos[next++]
+      try {
+        await sbx.files.write(photo.file_path, photo.data)
+      } catch (error) {
+        // A canceled or expired preview stops here; only a failed upload is skipped.
+        if (signal.aborted) throw error
+        failed++
+        console.warn(`[images] upload failed: ${photo.file_path}`, error instanceof Error ? error.name : 'error')
+      }
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(3, photos.length) }, upload))
+  if (failed) console.warn(`[images] ${failed} of ${photos.length} photos could not be uploaded to ${sbx.sandboxId}`)
+}
+
 async function writeFiles(sbx: Sandbox, files: WrittenFile[]) {
   await sbx.files.write(files.map(file => ({ path: file.file_path, data: file.file_content })))
   for (const file of files) {
@@ -751,28 +823,41 @@ async function repairWithModel(
   config: LLMModelConfig | undefined,
   ctx: RepairContext,
   parentSignal: AbortSignal,
+  identity = '',
 ): Promise<WrittenFile[] | null> {
   parentSignal.throwIfAborted()
   if (!model || !config) return null
+  // The requested model first, then the same provider's backup. A rejected key stops here.
+  const attempts = modelAttempts(model, config)
   const controller = new AbortController()
+  const deadline = Date.now() + 60_000
   const timer = setTimeout(() => controller.abort(previewTimeout('Automatic preview repair timed out after 60 seconds. Wait 30 seconds, then retry.')), 60_000)
   const signal = AbortSignal.any([parentSignal, controller.signal])
   try {
-    const { text } = await withSignal(generateText({
-      model: getModelClient(model, config) as LanguageModel,
-      prompt: repairPrompt(ctx),
-      maxRetries: 0,
-      temperature: 0,
-      abortSignal: signal,
-    }), signal)
-    signal.throwIfAborted()
-    return filesFromModel(ctx.files, ctx.error, text)
-  } catch (e) {
-    if (signal.aborted) throw signal.reason
-    console.warn(
-      '[EvoStack][REPAIR] model unavailable',
-      e instanceof Error ? e.message : e,
-    )
+    for (let i = 0; i < attempts.length; i++) {
+      const attempt = attempts[i]
+      // The requested model keeps the whole budget, as before. Fallbacks share what is left:
+      // each but the last may use half of it, so a slow one cannot starve the next.
+      const attemptSignal = i > 0 && i < attempts.length - 1
+        ? AbortSignal.any([signal, AbortSignal.timeout(Math.max(5_000, Math.floor((deadline - Date.now()) / 2)))])
+        : signal
+      try {
+        const { text, usage } = await withSignal(generateText({
+          model: getModelClient(attempt.model, attempt.config) as LanguageModel,
+          prompt: repairPrompt(ctx) + identity,
+          maxRetries: 0,
+          temperature: 0,
+          abortSignal: attemptSignal,
+        }), attemptSignal)
+        signal.throwIfAborted()
+        console.log(`[EvoStack][REPAIR] ${attempt.model.id}: ${describeUsage(addUsage(null, attempt.model.id, usage))}`)
+        return filesFromModel(ctx.files, ctx.error, text)
+      } catch (e) {
+        if (signal.aborted) throw signal.reason
+        console.warn(`[EvoStack][REPAIR] model unavailable (${attempt.model.providerId}/${attempt.model.id})`, providerErrorText(e))
+        if (isAuthError(e)) break
+      }
+    }
     return null
   } finally { clearTimeout(timer) }
 }

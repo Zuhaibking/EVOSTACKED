@@ -125,6 +125,9 @@ importers:
       posthog-js:
         specifier: ^1.435.6
         version: 1.435.6(@types/react@19.3.0)(react@19.3.0)
+      prettier:
+        specifier: 3.9.9
+        version: 3.9.9
       prismjs:
         specifier: ^1.30.0
         version: 1.30.0

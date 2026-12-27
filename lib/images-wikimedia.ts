@@ -2,36 +2,59 @@ import { IMAGE_UA, isSafeImageUrl, type ImageCandidate } from './images-shared'
 
 const WIKI = 'https://commons.wikimedia.org/w/api.php'
 
+/** Recent successful searches: the three candidates of a brief ask for much the same subjects. */
+const recent = new Map<string, ImageCandidate[]>()
+const RECENT_LIMIT = 200
+const BUSY_RETRIES = 3
+
 export async function searchWikimedia(query: string, signal?: AbortSignal): Promise<ImageCandidate[]> {
-  const q = query.trim()
+  const q = query.trim().toLowerCase()
   if (!q) return []
+  const known = recent.get(q)
+  if (known) return known
   const url = `${WIKI}?${new URLSearchParams({
     action: 'query',
     format: 'json',
     origin: '*',
     generator: 'search',
-    gsrsearch: q,
+    gsrsearch: `${q} filetype:bitmap`, // no scanned books (PDF/DjVu)
     gsrnamespace: '6',
-    gsrlimit: '15',
+    gsrlimit: '30',
     prop: 'imageinfo',
     iiprop: 'url|size|mime|extmetadata',
     iiurlwidth: '1600',
   }).toString()}`
   try {
     signal?.throwIfAborted()
-    const res = await fetch(url, {
-      headers: {
-        Accept: 'application/json',
-        'User-Agent': IMAGE_UA,
-      },
-      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(12_000)]) : AbortSignal.timeout(12_000),
-    })
-    if (!res.ok) {
-      console.warn(`[images] wikimedia http ${res.status}`)
-      return []
+    for (let attempt = 0; ; attempt++) {
+      const res = await fetch(url, {
+        headers: {
+          Accept: 'application/json',
+          'User-Agent': IMAGE_UA,
+        },
+        signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(12_000)]) : AbortSignal.timeout(12_000),
+      })
+      if (!res.ok) {
+        console.warn(`[images] wikimedia http ${res.status}`)
+        return []
+      }
+      const data: unknown = await res.json()
+      // A busy search server answers 200 with an error body, which is not the same as "no photos".
+      const busy = (data as { error?: { code?: string } } | null)?.error?.code
+      if (busy) {
+        if (attempt < BUSY_RETRIES) {
+          await new Promise((resolve) => setTimeout(resolve, 500 * (attempt + 1) + Math.random() * 400))
+          signal?.throwIfAborted()
+          continue
+        }
+        console.warn(`[images] wikimedia ${busy}`)
+        return []
+      }
+      const found = parseWikimedia(data)
+      recent.set(q, found)
+      if (recent.size > RECENT_LIMIT) recent.delete(recent.keys().next().value!)
+      return found
     }
-    const data: unknown = await res.json()
-    return parseWikimedia(data)
   } catch (err) {
     console.warn(
       '[images] wikimedia search failed',
@@ -57,8 +80,9 @@ export function parseWikimedia(data: unknown): ImageCandidate[] {
     const original = str(info.url)
     const thumb = str(info.thumburl)
     const size = num(info.size)
+    // Full-size originals made sandbox uploads time out; the 1600px rendition is plenty for a page.
     const url =
-      size && size > 3_500_000 && thumb && isSafeImageUrl(thumb)
+      size && size > 600_000 && thumb && isSafeImageUrl(thumb)
         ? thumb
         : original
     if (!url || !isSafeImageUrl(url)) continue

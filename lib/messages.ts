@@ -1,4 +1,5 @@
-import { FragmentSchema, fragmentCodeText, fragmentSourceText } from './schema'
+import { FragmentSchema, fragmentCodeText, fragmentSourceFiles } from './schema'
+import { isFormHelper } from './form-helper'
 import { ExecutionResult } from './types'
 import { ModelMessage, DeepPartial } from 'ai'
 
@@ -26,7 +27,8 @@ export type Message = {
 
 export function toAISDKMessages(messages: Message[]): ModelMessage[] {
   return messages.map((message) => {
-    const source = fragmentSourceText(message.object)
+    // The platform's own form helper is never edited, so the model does not need to read it.
+    const source = fragmentSourceFiles(message.object).filter((file) => !isFormHelper(file.file_path)).map((file) => `FILE: ${file.file_path}\n${file.file_content}`).join('\n\n')
     let includedSource = false
     const parts = message.content.flatMap<MessageText | MessageImage>((content) => {
       if (content.type === 'image') {
@@ -60,6 +62,32 @@ export function toAISDKMessages(messages: Message[]): ModelMessage[] {
       content: parts.length > 0 ? parts : '',
     }
   })
+}
+
+/**
+ * The conversation one follow-up edit is sent with: the original brief, the project exactly as it
+ * is on screen now, and the request to apply.
+ *
+ * The chat history is shared by all three design directions and keeps every earlier answer with
+ * its full source. Sending it whole made an edit start from whichever version the model picked out
+ * of that history: a request made on one direction came back as a copy of another direction, and
+ * Inspect edits or restored versions were silently dropped. Earlier requests need no replay — the
+ * ones that belong to this project are already in its source.
+ */
+export function toEditMessages(messages: Message[], current: DeepPartial<FragmentSchema> | undefined): Message[] {
+  const firstAnswer = messages.findIndex((message) => message.role === 'assistant')
+  let request = messages.length - 1
+  while (request >= 0 && messages[request].role !== 'user') request--
+  if (!current || firstAnswer < 0 || request < firstAnswer) return messages
+  const project: Message = {
+    role: 'assistant',
+    content: [
+      { type: 'text', text: typeof current.commentary === 'string' ? current.commentary : '' },
+      { type: 'code', text: fragmentCodeText(current.code) },
+    ],
+    object: current,
+  }
+  return [...messages.slice(0, firstAnswer), project, messages[request]]
 }
 
 export async function toMessageImage(files: File[]) {

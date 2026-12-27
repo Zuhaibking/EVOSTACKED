@@ -1,6 +1,7 @@
 /**
  * Shared error handling utilities for API routes
  */
+import { AI_PROVIDER, isAuthError } from './ai-provider'
 
 export interface APIError {
   statusCode?: number
@@ -31,7 +32,7 @@ export function isOverloadedError(error: any): boolean {
  * Checks if an error is an access denied/unauthorized error
  */
 export function isAccessDeniedError(error: any): boolean {
-  return error && (error.statusCode === 403 || error.statusCode === 401)
+  return Boolean(error) && isAuthError(error)
 }
 
 /**
@@ -66,7 +67,9 @@ export function handleAPIError(
 
   if (isAccessDeniedError(error)) {
     return new Response(
-      'Access denied. Please make sure your API key is valid.',
+      context?.hasOwnApiKey
+        ? 'Access denied. Please make sure your API key is valid.'
+        : `${AI_PROVIDER.name} rejected the API key. Check ${AI_PROVIDER.keyName} in .env.local, then restart the server.`,
       { status: 403 },
     )
   }

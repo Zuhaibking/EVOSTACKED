@@ -5,6 +5,7 @@ import { pathToFileURL } from 'node:url'
 import { build } from 'esbuild'
 import { NotFoundError, Sandbox as WebSandbox } from 'e2b'
 import { Sandbox as InterpreterSandbox } from '@e2b/code-interpreter'
+import { formatFiles, formatSource } from './format-source'
 import type { ExecutionResultWeb } from './types'
 
 async function check() {
@@ -152,8 +153,8 @@ async function check() {
     assert.equal(fixture.creates[0].options.secure, true, 'nextjs-developer is a SECURE_TEMPLATES template: secured envd access')
     assert.equal(fixture.creates[0].options.metadata.userID, 'verified-user')
     assert.equal(fixture.creates[0].options.metadata.projectID, 'project-fixture')
-    assert.equal(rebuilt.fragment?.code, actualCode)
-    assert.deepEqual(rebuilt.fragment?.files, fragment.files)
+    assert.equal(rebuilt.fragment?.code, await formatSource('pages/index.tsx', actualCode))
+    assert.deepEqual(rebuilt.fragment?.files, await formatFiles(fragment.files))
     for (const file of rebuilt.fragment!.files!) assert.equal(files.get(file.file_path), file.file_content)
     for (const file of rebuilt.recoveryFragment!.files!) assert.match(file.file_content, /evo-image:\/\/campus courtyard/, file.file_path)
     assert.match(rebuilt.recoveryFragment!.code, /evo-image:\/\/campus courtyard/)

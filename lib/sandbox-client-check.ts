@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { createSandbox } from './sandbox-client'
+import { createSandbox, isPreviewUnreachable } from './sandbox-client'
 
 async function check() {
   const original = globalThis.fetch
@@ -34,6 +34,14 @@ async function check() {
     assert.equal((await createSandbox({})).sbxId, 'unconfirmed')
     globalThis.fetch = async () => new Response(JSON.stringify({ error: 'Unexpected shape' }))
     await assert.rejects(createSandbox({}), /could not be created/)
+    let tries = 0
+    const unreachable = () => new Response(JSON.stringify({ error: 'Could not reach the preview service.', code: 'PREVIEW_UNREACHABLE' }), { status: 503 })
+    globalThis.fetch = async () => ++tries === 1 ? unreachable() : new Response(JSON.stringify({ sbxId: 'second-try', template: 'nextjs-developer', url: 'https://x.e2b.app' }))
+    assert.equal((await createSandbox({})).sbxId, 'second-try', 'A dropped connection is retried')
+    globalThis.fetch = async () => { tries++; return unreachable() }
+    await assert.rejects(createSandbox({}), (error: Error) => /Could not reach/.test(error.message) && isPreviewUnreachable(error))
+    assert.equal(isPreviewUnreachable(new Error('TypeScript compilation failed')), false, 'A broken project is not a connection problem')
+    assert.equal(tries, 4, 'Only once per preview')
     const source = { code: 'saved source', template: 'nextjs-developer', file_path: 'pages/index.tsx' }
     const cached = { sbxId: 'saved', template: source.template, url: 'https://saved.e2b.app', fragment: source, recoveryFragment: { ...source, code: 'portable source' }, imageQueries: [{ file: 'campus.jpg', query: 'campus courtyard' }] }
     let sent: any

@@ -7,7 +7,7 @@
  */
 import { FieldInput } from './field-input'
 import { DateValue } from './field-value'
-import { ApiError, apiFetch, currencyOf, formatAbsolute, isBlank, lowerNoun, ModuleStyles, parseDate, recordsUrl, StatusPill, statusFieldOf, titleOf } from './shared'
+import { ApiError, apiFetch, currencyOf, formatAbsolute, isBlank, lowerNoun, ModuleStyles, parseDate, recordsUrl, SampleBadge, StatusPill, statusFieldOf, titleOf } from './shared'
 import { Button } from '@/components/ui/button'
 import type { Blueprint, Collection, Field, RecordRow } from '@/lib/platform/types'
 import { cn } from '@/lib/utils'
@@ -208,6 +208,7 @@ function DrawerForm({ projectId, collection, blueprint, record, defaults, onClos
             </p>
             <div className="mt-1.5 flex min-w-0 flex-wrap items-center gap-2">
               <DialogPrimitive.Title className="truncate text-lg font-semibold leading-tight tracking-tight text-foreground">{title}</DialogPrimitive.Title>
+              <SampleBadge record={record} />
               {statusField && !isBlank(status) && <StatusPill value={status} />}
             </div>
             <p className="mt-1 text-[12.5px] text-muted-foreground">

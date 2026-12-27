@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { Sandbox } from 'e2b'
 import { POST } from '../app/api/sandbox/route'
+import { formatFiles } from './format-source'
 import type { ExecutionResultWeb } from './types'
 
 async function check() {
@@ -75,9 +76,11 @@ async function check() {
     assert.equal(ready.fragment?.code, writes.get('pages/index.tsx'))
     assert.match(ready.fragment!.code, /__evoHydrationReact.useEffect/)
     assert.notEqual(ready.fragment?.code, fragment.code)
-    assert.deepEqual(ready.fragment?.files, fragment.files)
-    for (const file of fragment.files) assert.equal(writes.get(file.file_path), file.file_content)
-    assert.deepEqual(ready.recoveryFragment?.files, fragment.files)
+    const readable = await formatFiles(fragment.files)
+    assert.match(readable[0].file_content, /\n  return <h1>Welcome<\/h1>;\n/, 'Compressed source is laid out over several lines')
+    assert.deepEqual(ready.fragment?.files, readable)
+    for (const file of readable) assert.equal(writes.get(file.file_path), file.file_content)
+    assert.deepEqual(ready.recoveryFragment?.files, readable)
     assert.equal(ready.health?.verified, false)
     assert.equal(ready.health?.runtimeStatus, 'skipped')
     assert.equal(ready.health?.buildStatus, 'passed')

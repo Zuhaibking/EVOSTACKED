@@ -2,7 +2,7 @@
  * Per-project isolated backend storage: ONE SQLite file per project at
  * `.data/platform/<projectId>.sqlite` (node:sqlite, no dependency).
  *
- * - internal tables: _meta, _events, _settings, _workflows
+ * - internal tables: _meta, _events, _settings, _workflows, _samples (which records are demo data)
  * - one real SQL table per blueprint collection (typed columns + indexes)
  * - identifiers are validated against IDENT and double-quoted; values are ALWAYS bound
  */
@@ -14,14 +14,15 @@ import {
   FIELD_TYPES, IDENT,
   type Blueprint, type Collection, type EventSource, type Field, type FieldType, type PlatformEvent,
   type PlatformMeta, type ProjectSpec, type RecordRow, type SeedData, type Setting, type Workflow,
+  mainMoneyField,
 } from './types'
+import { alignBlueprintToForms, type FormHints } from './forms'
 import { coerceSettingValue, validateRecord } from './validate'
 import { HIDDEN_STATUSES, isHiddenStatus, isInternalField, visibilityFlags } from './visibility'
 
 export const PROJECT_ID = /^[A-Za-z0-9_-]{1,128}$/
 const RECORD_ID = /^[A-Za-z0-9_-]{1,64}$/
 const DERIVED_IDENT = /^[a-z][a-z0-9_]{0,120}$/
-const DAY = 86_400_000
 
 export class PlatformError extends Error {
   constructor(public status: number, public code: string, message?: string, public details?: unknown) {
@@ -67,6 +68,7 @@ CREATE TABLE IF NOT EXISTS "_events" (
 );
 CREATE TABLE IF NOT EXISTS "_settings" (key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS "_workflows" (key TEXT PRIMARY KEY, enabled INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE IF NOT EXISTS "_samples" (collection TEXT NOT NULL, record_id TEXT NOT NULL, PRIMARY KEY (collection, record_id));
 `
 
 const MAX_OPEN_HANDLES = 100
@@ -301,11 +303,35 @@ export function getMeta(projectId: string): PlatformMeta | null {
     blueprint,
     createdAt: typeof m.createdAt === 'string' ? m.createdAt : new Date(0).toISOString(),
   }
+  if (!m.samplesTagged) tagSeededRows(h, blueprint)
   return h.meta
 }
 
+/**
+ * Projects launched before sample data became optional were filled with invented records. Mark them,
+ * so they are recognisable and removable. Nothing is deleted, and a record the owner has edited or
+ * that was really submitted (it has a `record.created` event) is never marked.
+ */
+function tagSeededRows(h: Handle, bp: Blueprint) {
+  const row = prep(h, `SELECT ts, payload FROM "_events" WHERE type = 'provisioned' ORDER BY id LIMIT 1`).get() as { ts: string; payload: string | null } | undefined
+  const seeded = Number((safeJson(row?.payload) as { seeded?: unknown } | null)?.seeded ?? 0)
+  tx(h, () => {
+    if (row && seeded > 0) {
+      for (const c of bp.collections) {
+        prep(h, `INSERT OR IGNORE INTO "_samples" (collection, record_id)
+          SELECT ?, "id" FROM ${quoteIdent(c.key)} WHERE "created_at" <= ? AND "id" NOT IN (
+            SELECT record_id FROM "_events" WHERE collection = ? AND record_id IS NOT NULL
+              AND (type = 'record.created' OR (type = 'record.updated' AND source = 'dashboard')))`).run(c.key, row.ts, c.key)
+      }
+    }
+    prep(h, 'INSERT OR REPLACE INTO "_meta" (key, value) VALUES (?, ?)').run('samplesTagged', 'true')
+  })
+}
+
 export function getCollection(meta: PlatformMeta, key: string): Collection | null {
-  return meta.blueprint.collections.find((c) => c.key === key) ?? null
+  const find = (k: string | undefined) => (k ? meta.blueprint.collections.find((c) => c.key === k) : undefined)
+  // The website's form key may be an alias of the collection that stores it (reservations → bookings).
+  return find(key) ?? find(meta.blueprint.formAliases?.[key]) ?? null
 }
 
 function resolve(projectId: string, collectionKey: string): { h: Handle; meta: PlatformMeta; c: Collection } {
@@ -321,11 +347,11 @@ export type ProvisionInput = {
   ownerId: string
   spec: ProjectSpec | null
   blueprint: Blueprint
-  seed?: SeedData | null
   /** Wipe + re-create when the project already exists (default: return existing meta). */
   force?: boolean
 }
 
+/** Creates the project's database: schema, settings and workflows. Business collections start empty. */
 export function provisionProject(input: ProvisionInput): PlatformMeta {
   const { projectId, ownerId } = input
   assertProjectId(projectId)
@@ -342,42 +368,16 @@ export function provisionProject(input: ProvisionInput): PlatformMeta {
   const h = openHandle(projectId, true)!
   const now = Date.now()
   const createdAt = new Date(now).toISOString()
-  let seeded = 0
 
   tx(h, () => {
-    for (const c of bp.collections) {
-      const cols = ['"id" TEXT PRIMARY KEY', '"created_at" TEXT NOT NULL', '"updated_at" TEXT NOT NULL', ...c.fields.map((f) => `${quoteIdent(f.key)} ${sqlType(f.type)}`)]
-      h.db.exec(`CREATE TABLE IF NOT EXISTS ${quoteIdent(c.key)} (${cols.join(', ')})`)
-      h.db.exec(`CREATE INDEX IF NOT EXISTS ${quoteDerived(`ix_${c.key}_created_at`)} ON ${quoteIdent(c.key)} ("created_at")`)
-      for (const k of [c.statusField, c.dateField]) {
-        if (k) h.db.exec(`CREATE INDEX IF NOT EXISTS ${quoteDerived(`ix_${c.key}_${k}`)} ON ${quoteIdent(c.key)} (${quoteIdent(k)})`)
-      }
-    }
-    const meta: Record<string, unknown> = { ownerId, spec: input.spec ?? null, blueprint: bp, appName: bp.appName, projectType: bp.projectType, createdAt }
+    for (const c of bp.collections) createTable(h, c)
+    const meta: Record<string, unknown> = { ownerId, spec: input.spec ?? null, blueprint: bp, appName: bp.appName, projectType: bp.projectType, createdAt, samplesTagged: true }
     const putMeta = prep(h, 'INSERT OR REPLACE INTO "_meta" (key, value) VALUES (?, ?)')
     for (const [k, v] of Object.entries(meta)) putMeta.run(k, JSON.stringify(v))
     const putSetting = prep(h, 'INSERT OR REPLACE INTO "_settings" (key, value) VALUES (?, ?)')
     for (const s of bp.settings) putSetting.run(s.key, String(s.value ?? ''))
     const putWf = prep(h, 'INSERT OR REPLACE INTO "_workflows" (key, enabled) VALUES (?, ?)')
     for (const w of bp.workflows) putWf.run(w.key, w.enabled === false ? 0 : 1)
-
-    for (const c of bp.collections) {
-      const rows = Array.isArray(input.seed?.[c.key]) ? input.seed![c.key].slice(0, 500) : []
-      for (const raw of rows) {
-        if (!raw || typeof raw !== 'object') continue
-        const v = validateRecord(c, raw, { mode: 'create', lenient: true })
-        const rawCreated = (raw as Record<string, unknown>).created_at
-        const parsed = typeof rawCreated === 'string' ? Date.parse(rawCreated) : NaN
-        // Spread seed rows over the last 14 days (biased toward recent → a believable growth curve).
-        const ts = new Date(Number.isFinite(parsed) ? parsed : now - Math.floor(Math.pow(Math.random(), 1.4) * 14 * DAY)).toISOString()
-        const rawId = (raw as Record<string, unknown>).id
-        const id = typeof rawId === 'string' && RECORD_ID.test(rawId) ? rawId : newRecordId(c.key)
-        try {
-          insertRow(h, c, { ...v.data, id, created_at: ts, updated_at: ts })
-          seeded++
-        } catch { /* duplicate seed id etc. — skip the row */ }
-      }
-    }
   })
 
   h.meta = null
@@ -387,10 +387,121 @@ export function provisionProject(input: ProvisionInput): PlatformMeta {
     collection: null,
     recordId: null,
     source: 'system',
-    summary: `Backend provisioned for ${bp.appName} · ${bp.collections.length} collection${bp.collections.length === 1 ? '' : 's'} · ${seeded} sample record${seeded === 1 ? '' : 's'}`,
-    payload: { collections: bp.collections.map((c) => c.key), seeded },
+    summary: `Backend ready for ${bp.appName} · ${bp.collections.length} empty collection${bp.collections.length === 1 ? '' : 's'}`,
+    payload: { collections: bp.collections.map((c) => c.key), seeded: 0 },
   })
   return meta
+}
+
+function createTable(h: Handle, c: Collection) {
+  const cols = ['"id" TEXT PRIMARY KEY', '"created_at" TEXT NOT NULL', '"updated_at" TEXT NOT NULL', ...c.fields.map((f) => `${quoteIdent(f.key)} ${sqlType(f.type)}`)]
+  h.db.exec(`CREATE TABLE IF NOT EXISTS ${quoteIdent(c.key)} (${cols.join(', ')})`)
+  h.db.exec(`CREATE INDEX IF NOT EXISTS ${quoteDerived(`ix_${c.key}_created_at`)} ON ${quoteIdent(c.key)} ("created_at")`)
+  for (const k of [c.statusField, c.dateField]) {
+    if (k) h.db.exec(`CREATE INDEX IF NOT EXISTS ${quoteDerived(`ix_${c.key}_${k}`)} ON ${quoteIdent(c.key)} (${quoteIdent(k)})`)
+  }
+}
+
+/**
+ * The website gained a form or a field after launch: add what is missing. Only ever creates tables
+ * and columns; existing records, columns and labels are untouched. Returns what was added.
+ */
+export function syncWebsiteForms(projectId: string, hints: FormHints): string[] {
+  const meta = getMeta(projectId)
+  if (!meta) return []
+  const { blueprint, added } = alignBlueprintToForms(meta.blueprint, hints)
+  if (JSON.stringify(blueprint) === JSON.stringify(meta.blueprint)) return []
+  const h = handles.get(projectId)!
+  const next = sanitizeBlueprint(blueprint)
+  tx(h, () => {
+    for (const c of next.collections) {
+      createTable(h, c)
+      const have = new Set((h.db.prepare(`PRAGMA table_info(${quoteIdent(c.key)})`).all() as { name: string }[]).map((r) => r.name))
+      for (const f of c.fields) if (!have.has(f.key)) h.db.exec(`ALTER TABLE ${quoteIdent(c.key)} ADD COLUMN ${quoteIdent(f.key)} ${sqlType(f.type)}`)
+    }
+    prep(h, 'INSERT OR REPLACE INTO "_meta" (key, value) VALUES (?, ?)').run('blueprint', JSON.stringify(next))
+    if (added.length) {
+      emitEvent(projectId, {
+        type: 'settings.updated', collection: null, recordId: null, source: 'system',
+        summary: `Website forms changed · added ${added.slice(0, 3).join(', ')}${added.length > 3 ? ` +${added.length - 3} more` : ''}`,
+        payload: { added },
+      })
+    }
+  })
+  h.stmts.clear() // cached SELECT * statements predate the new columns
+  h.meta = null
+  return added
+}
+
+// ───────────────────────── sample data (only ever added on request) ─────────────────────────
+/** Set for the duration of one synchronous test submission; everything it creates is marked as a sample. */
+let sampling: string | null = null
+
+function markSample(h: Handle, collection: string, recordId: string) {
+  prep(h, 'INSERT OR IGNORE INTO "_samples" (collection, record_id) VALUES (?, ?)').run(collection, recordId)
+}
+function isSample(h: Handle, collection: string, recordId: string): boolean {
+  return Boolean(prep(h, 'SELECT 1 AS hit FROM "_samples" WHERE collection = ? AND record_id = ?').get(collection, recordId))
+}
+
+/** Records created inside `fn` are samples, and `fn` cannot change any real record. */
+export function withSamples<T>(projectId: string, fn: () => T): T {
+  const before = sampling
+  sampling = projectId
+  try { return fn() } finally { sampling = before }
+}
+
+export function countSamples(projectId: string): number {
+  if (!getMeta(projectId)) return 0
+  return Number((prep(handles.get(projectId)!, 'SELECT COUNT(*) AS n FROM "_samples"').get() as { n: number }).n)
+}
+
+/** Adds demo records, each marked as a sample. Workflows do not run on them. */
+export function loadSamples(projectId: string, rows: SeedData): number {
+  const meta = getMeta(projectId)
+  if (!meta) throw new PlatformError(404, 'not_provisioned', 'Backend is not provisioned for this project')
+  if (countSamples(projectId)) throw new PlatformError(409, 'samples_loaded', 'Sample data is already loaded. Remove it before loading it again.')
+  const h = handles.get(projectId)!
+  return tx(h, () => {
+    let added = 0
+    for (const c of meta.blueprint.collections) {
+      for (const raw of (Array.isArray(rows[c.key]) ? rows[c.key] : []).slice(0, 200)) {
+        const { data } = validateRecord(c, raw, { mode: 'create', lenient: true })
+        const parsed = typeof raw.created_at === 'string' ? Date.parse(raw.created_at) : NaN
+        const ts = new Date(Number.isFinite(parsed) ? parsed : Date.now()).toISOString()
+        const id = newRecordId(c.key)
+        insertRow(h, c, { ...data, id, created_at: ts, updated_at: ts })
+        markSample(h, c.key, id)
+        added++
+      }
+    }
+    emitEvent(projectId, {
+      type: 'settings.updated', collection: null, recordId: null, source: 'dashboard',
+      summary: `Loaded ${added} sample record${added === 1 ? '' : 's'}`, payload: { samples: added },
+    })
+    return added
+  })
+}
+
+/** Deletes the marked records and the activity they caused. Every other record stays. */
+export function removeSamples(projectId: string): number {
+  const meta = getMeta(projectId)
+  if (!meta) throw new PlatformError(404, 'not_provisioned', 'Backend is not provisioned for this project')
+  const h = handles.get(projectId)!
+  return tx(h, () => {
+    let removed = 0
+    for (const c of meta.blueprint.collections) {
+      const marked = '(SELECT record_id FROM "_samples" WHERE collection = ?)'
+      removed += Number(prep(h, `DELETE FROM ${quoteIdent(c.key)} WHERE "id" IN ${marked}`).run(c.key).changes)
+      prep(h, `DELETE FROM "_events" WHERE collection = ? AND record_id IN ${marked}`).run(c.key, c.key)
+    }
+    h.db.exec('DELETE FROM "_samples"')
+    emitEvent(projectId, {
+      type: 'settings.updated', collection: null, recordId: null, source: 'dashboard',
+      summary: `Removed ${removed} sample record${removed === 1 ? '' : 's'}`, payload: { removed },
+    })
+    return removed
+  })
 }
 
 function insertRow(h: Handle, c: Collection, row: Record<string, unknown>) {
@@ -417,6 +528,12 @@ export type ListOptions = {
 
 const SEARCHABLE: FieldType[] = ['text', 'longtext', 'email', 'phone', 'url', 'enum', 'relation', 'tags']
 
+/** A collection key as a SQL string literal; IDENT leaves nothing to escape. */
+function sqlText(key: string): string {
+  if (!IDENT.test(key)) throw new PlatformError(400, 'invalid_identifier', 'Invalid identifier')
+  return `'${key}'`
+}
+
 function clampInt(v: unknown, def: number, min: number, max: number) {
   const n = typeof v === 'number' ? v : typeof v === 'string' && v.trim() ? Number(v) : NaN
   return Number.isFinite(n) ? Math.min(max, Math.max(min, Math.floor(n))) : def
@@ -429,6 +546,7 @@ export function listRecords(projectId: string, collectionKey: string, opts: List
   const pub = !!opts.publicOnly
   const fields = pub ? c.fields.filter((f) => !isInternalField(f.key)) : c.fields
   if (pub) {
+    where.push(`"id" NOT IN (SELECT record_id FROM "_samples" WHERE collection = ${sqlText(c.key)})`)
     for (const f of visibilityFlags(c)) where.push(`COALESCE(${quoteIdent(f.key)}, 0) <> 0`)
     if (c.statusField) {
       const col = quoteIdent(c.statusField)
@@ -462,7 +580,9 @@ export function listRecords(projectId: string, collectionKey: string, opts: List
 
   const total = Number((prep(h, `SELECT COUNT(*) AS n FROM ${table}${whereSql}`).get(...params) as { n: number }).n)
   const rows = prep(h, `SELECT * FROM ${table}${whereSql} ORDER BY ${quoteIdent(sort)} ${dir}, "id" ${dir} LIMIT ? OFFSET ?`).all(...params, limit, offset) as Record<string, unknown>[]
-  return { rows: rows.map((r) => fromDb(c, r)), total }
+  if (pub) return { rows: rows.map((r) => fromDb(c, r)), total }
+  const samples = new Set((prep(h, 'SELECT record_id FROM "_samples" WHERE collection = ?').all(c.key) as { record_id: string }[]).map((r) => r.record_id))
+  return { rows: rows.map((r) => ({ ...fromDb(c, r), ...(samples.has(String(r.id)) ? { _sample: true } : {}) })), total }
 }
 
 export function getRecord(projectId: string, collectionKey: string, recordId: string): RecordRow | null {
@@ -511,6 +631,7 @@ export function createRecord(projectId: string, collectionKey: string, data: Rec
     try {
       return tx(h, () => {
         insertRow(h, c, { ...values, id, created_at: now, updated_at: now })
+        if (sampling === projectId) markSample(h, c.key, id)
         const record = getRecord(projectId, c.key, id)!
         emitEvent(projectId, {
           type: 'record.created', collection: c.key, recordId: id, source,
@@ -539,7 +660,7 @@ function sameValue(a: unknown, b: unknown) {
 export function updateRecord(projectId: string, collectionKey: string, recordId: string, patch: Record<string, unknown>, source: EventSource = 'dashboard'): UpdateResult | null {
   const { h, c } = resolve(projectId, collectionKey)
   const before = getRecord(projectId, c.key, recordId)
-  if (!before) return null
+  if (!before || (sampling === projectId && !isSample(h, c.key, recordId))) return null
   const values = pickKnown(c, patch)
   const fields = c.fields.filter((f) => f.key in values)
   // Normalize via DB round-trip semantics before diffing.
@@ -570,6 +691,7 @@ export function deleteRecord(projectId: string, collectionKey: string, recordId:
   if (!before) return null
   tx(h, () => {
     prep(h, `DELETE FROM ${quoteIdent(c.key)} WHERE "id" = ?`).run(recordId)
+    prep(h, 'DELETE FROM "_samples" WHERE collection = ? AND record_id = ?').run(c.key, recordId)
     emitEvent(projectId, {
       type: 'record.deleted', collection: c.key, recordId, source,
       summary: `Deleted ${lcFirst(c.singular)} ${titleOf(c, before)}${sourceSuffix(source)}`,
@@ -781,18 +903,17 @@ export function humanize(s: string): string {
   return /^[a-z0-9]+(_[a-z0-9]+)+$/.test(s) ? s.replace(/_/g, ' ') : s
 }
 
-/** "2026-11-26T19:30:00.000Z" → "Nov 26, 7:30 PM" · "2026-11-26" → "Nov 26, 2026" (UTC, as stored). */
+/** Dates are plain calendar days; date-times are stored in UTC and shown in the server's own time zone. */
 export function formatWhen(v: string, withTime: boolean): string {
   const d = new Date(v.length === 10 ? `${v}T00:00:00Z` : v)
   if (Number.isNaN(d.getTime())) return v
   return new Intl.DateTimeFormat('en-US', withTime
-    ? { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', timeZone: 'UTC' }
+    ? { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }
     : { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' }).format(d)
 }
 
 function moneyField(c: Collection, r: RecordRow): Field | undefined {
-  const money = c.fields.filter((f) => f.type === 'money' && typeof r[f.key] === 'number')
-  return money.find((f) => /total|amount|price|value|revenue|budget|fee/.test(f.key)) ?? money[0]
+  return mainMoneyField(c.fields, (f) => typeof r[f.key] === 'number')
 }
 
 function summarizeCreated(projectId: string, c: Collection, r: RecordRow, source: EventSource) {

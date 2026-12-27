@@ -18,6 +18,7 @@ import {
   type ModuleProps,
   ModuleStyles,
   recordsUrl,
+  SampleBadge,
   statusFieldOf,
   tableFieldsOf,
   toFailed,
@@ -120,7 +121,7 @@ export function TableModule({ projectId, collection, blueprint, refreshKey }: Mo
 
   const onSaved = (r: RecordRow) => {
     mark(r.id)
-    setResult((d) => (d?.rows ? { ...d, rows: d.rows.map((x) => (x.id === r.id ? r : x)) } : d))
+    setResult((d) => (d?.rows ? { ...d, rows: d.rows.map((x) => (x.id === r.id ? { ...x, ...r } : x)) } : d))
     setLocalTick((t) => t + 1)
   }
   const onDeleted = (id: string) => {
@@ -233,8 +234,17 @@ export function TableModule({ projectId, collection, blueprint, refreshKey }: Mo
                             NUMERIC.has(f.type) && 'text-right',
                           )}
                         >
-                          <div className={cn('max-w-[22rem] truncate', c === 0 && 'max-w-[18rem]')}>
-                            <FieldValue field={f} value={r[f.key]} currency={currency} relationLabel={relationLabels[f.key]?.[String(r[f.key])]} />
+                          <div className={cn('max-w-[22rem] truncate', c === 0 && 'flex max-w-[20rem] items-center gap-2')}>
+                            {c === 0 ? (
+                              <>
+                                <span className="min-w-0 truncate">
+                                  <FieldValue field={f} value={r[f.key]} currency={currency} relationLabel={relationLabels[f.key]?.[String(r[f.key])]} />
+                                </span>
+                                <SampleBadge record={r} />
+                              </>
+                            ) : (
+                              <FieldValue field={f} value={r[f.key]} currency={currency} relationLabel={relationLabels[f.key]?.[String(r[f.key])]} />
+                            )}
                           </div>
                         </td>
                       ))}

@@ -131,7 +131,7 @@ export function LaunchBackend({
     setDetail({})
     setCurrent(0)
     try {
-      // 1. Blueprint + provisioning (server designs the schema, creates the DB and seeds it).
+      // 1. Blueprint + provisioning (server designs the schema, and creates an empty database).
       const [res] = await Promise.all([
         fetch(`${base}/provision`, {
           method: 'POST',
@@ -148,7 +148,7 @@ export function LaunchBackend({
       const collections = meta?.blueprint?.collections?.length
       setDetail((d) => ({ ...d, design: collections ? `${collections} collections · ${meta?.blueprint.modules?.length ?? 0} modules` : 'Blueprint ready' }))
 
-      // 2. Confirm the isolated database exists and report what was seeded.
+      // 2. Confirm the isolated database exists and report what it holds.
       step = 1
       setCurrent(1)
       const [info] = await Promise.all([
@@ -159,29 +159,30 @@ export function LaunchBackend({
       if (!info?.ok) throw new StepError(1, info ? await readError(info, 'The project database did not respond') : 'The project database did not respond.')
       const body = (await info.json().catch(() => null)) as { meta?: PlatformMeta; counts?: Record<string, number> } | null
       meta = meta ?? body?.meta
-      const seeded = Object.values(body?.counts ?? {}).reduce((sum, n) => sum + (Number(n) || 0), 0)
-      setDetail((d) => ({ ...d, database: 'Seeding data…' }))
-      await sleep(350)
-      if (!alive()) return
-      setDetail((d) => ({ ...d, database: `${seeded} records seeded` }))
+      const stored = Object.values(body?.counts ?? {}).reduce((sum, n) => sum + (Number(n) || 0), 0)
+      setDetail((d) => ({ ...d, database: stored ? `${stored} records kept` : 'Empty and ready' }))
 
       // 3. Point the live website at its new API (best-effort: the dashboard works without it).
       step = 2
       setCurrent(2)
       let connected = false
       if (sbxId) {
-        const [conn] = await Promise.all([
-          fetch(`${base}/connect`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ sbxId }),
-          }).catch(() => null),
-          sleep(450),
-        ])
-        connected = Boolean(conn?.ok)
+        // Writing the connection file is repeatable, so a brief network failure gets a second try.
+        for (let attempt = 0; attempt < 2 && !connected && alive(); attempt++) {
+          const [conn] = await Promise.all([
+            fetch(`${base}/connect`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ sbxId }),
+            }).catch(() => null),
+            sleep(450),
+          ])
+          connected = Boolean(conn?.ok)
+          if (conn && conn.status < 500) break
+        }
       }
       if (!alive()) return
-      setDetail((d) => ({ ...d, connect: connected ? 'Forms now save to your backend' : sbxId ? 'Skipped — preview could not be reached' : 'Skipped — no live preview' }))
+      setDetail((d) => ({ ...d, connect: connected ? 'Forms now save to your backend' : sbxId ? 'Preview not reached — reload it to connect' : 'Skipped — no live preview' }))
 
       // 4. Ready.
       step = 3
@@ -222,7 +223,7 @@ export function LaunchBackend({
                   Make it real: launch backend &amp; control center for {displayName}
                 </p>
                 <p className="mt-1 text-[12px] leading-relaxed text-muted-foreground">
-                  Creates an isolated database, a REST API and an admin panel tailored to {projectType ? <span className="font-medium text-foreground">{projectType}</span> : 'your project'}. Website form submissions appear in the dashboard live.
+                  Creates an isolated database, a REST API and an admin panel tailored to {projectType ? <span className="font-medium text-foreground">{projectType}</span> : 'your project'}. It starts empty; website form submissions appear in the dashboard live.
                 </p>
                 <div className="mt-2 flex flex-wrap gap-1.5 text-[11px] text-muted-foreground">
                   <span className="inline-flex items-center gap-1 rounded-md border border-border bg-background/70 px-1.5 py-0.5"><DatabaseZap className="h-3 w-3" />Isolated database</span>
@@ -284,14 +285,13 @@ export function LaunchBackend({
                 const done = stage === 'ready' || index < current
                 const active = stage === 'running' && index === current
                 const failed = stage === 'error' && error?.step === index
-                const label = s.key === 'database' && active && detail.database ? detail.database : s.label
                 return (
                   <li key={s.key} className={`flex min-w-0 items-start gap-2 rounded-lg border px-2.5 py-2 text-[12px] ${failed ? 'border-destructive/40 bg-destructive/5' : active ? 'border-brand/30 bg-brand/[0.05]' : 'border-border/70 bg-background/60'}`}>
                     <span className={`mt-px flex h-4 w-4 shrink-0 items-center justify-center rounded-full border ${done ? 'border-brand-accent/30 bg-brand-accent/10 text-brand-accent' : failed ? 'border-destructive/40 text-destructive' : active ? 'border-brand/40 text-brand' : 'border-border text-muted-foreground/60'}`}>
                       {done ? <Check className="h-2.5 w-2.5" /> : failed ? <CircleAlert className="h-2.5 w-2.5" /> : active ? <Loader2 className="h-2.5 w-2.5 animate-spin" /> : <span className="font-mono text-[8px]">{index + 1}</span>}
                     </span>
                     <span className="min-w-0">
-                      <span className={`block truncate font-medium ${done || active || failed ? 'text-foreground' : 'text-muted-foreground'}`}>{label}</span>
+                      <span className={`block truncate font-medium ${done || active || failed ? 'text-foreground' : 'text-muted-foreground'}`}>{s.label}</span>
                       {done && detail[s.key] && <span className="block truncate text-[11px] text-muted-foreground">{detail[s.key]}</span>}
                     </span>
                   </li>

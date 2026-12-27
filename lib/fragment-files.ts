@@ -1,7 +1,10 @@
 /** Files the sandbox should write for a generated fragment. */
 
+import { sanitizeCssModule } from './css-module-safe'
+import { withFormHelper } from './form-helper'
 import { sanitizeHydrationFile } from './hydrate-safe'
 import { sanitizeMotionFile } from './motion-safe'
+import { withPhotoMap } from './photo-map'
 import { sanitizeSyntaxFile } from './syntax-safe'
 import { normalizeProjectPath, validateProjectFiles } from './project-paths'
 
@@ -56,9 +59,16 @@ export function fragmentFiles(fragment: {
   return checkedFiles(files)
 }
 
-function checkedFiles(files: WrittenFile[]) {
+function checkedFiles(generated: WrittenFile[]) {
+  const files = withPhotoMap(withFormHelper(generated))
   validateProjectFiles(files)
-  return files.map(file => safeFile({ ...file, file_path: normalizeProjectPath(file.file_path) }))
+  const paths = new Set(files.map(file => normalizeProjectPath(file.file_path)))
+  return files.map(file => {
+    const path = normalizeProjectPath(file.file_path)
+    // JSX in a .ts data file (icons, mostly) cannot compile; imports have no extension, so .tsx is safe.
+    const tsx = /(?<!\.d)\.ts$/.test(path) && /<\/[A-Za-z]|\/>/.test(file.file_content) && !paths.has(`${path}x`)
+    return safeFile({ ...file, file_path: tsx ? `${path}x` : path })
+  })
 }
 
 export function fragmentWithFiles<T extends { file_path: string; code: string }>(fragment: T, files: WrittenFile[]) {
@@ -69,13 +79,13 @@ export function fragmentWithFiles<T extends { file_path: string; code: string }>
 function safeFile(file: WrittenFile): WrittenFile {
   return {
     ...file,
-    file_content: sanitizeSyntaxFile(
+    file_content: sanitizeCssModule(file.file_path, sanitizeSyntaxFile(
       file.file_path,
       sanitizeHydrationFile(
         file.file_path,
         sanitizeMotionFile(file.file_path, file.file_content),
       ),
-    ),
+    )),
   }
 }
 

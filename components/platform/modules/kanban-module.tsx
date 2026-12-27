@@ -26,6 +26,7 @@ import {
   parseDate,
   plainValue,
   recordsUrl,
+  SampleBadge,
   statusFieldOf,
   subtitleFieldOf,
   titleOf,
@@ -121,7 +122,7 @@ function KanbanBoard({ projectId, collection, blueprint, refreshKey, statusField
     try {
       const res = await apiFetch<{ record: RecordRow }>(recordsUrl(projectId, collection.key, id), { method: 'PATCH', json: { data: { [sKey]: to } } })
       inflight.current.delete(id)
-      if (res?.record) setRows((rs) => rs?.map((r) => (r.id === id ? res.record : r)) ?? rs)
+      if (res?.record) setRows((rs) => rs?.map((r) => (r.id === id ? { ...r, ...res.record } : r)) ?? rs)
     } catch (e) {
       inflight.current.delete(id)
       setRows((rs) => rs?.map((r) => (r.id === id ? { ...r, [sKey]: prev.status, updated_at: prev.updated_at } : r)) ?? rs)
@@ -140,7 +141,7 @@ function KanbanBoard({ projectId, collection, blueprint, refreshKey, statusField
   const openEdit = (r: RecordRow) => setDrawer({ open: true, record: r })
   const onSaved = (r: RecordRow) => {
     mark(r.id)
-    setRows((rs) => (rs ? (rs.some((x) => x.id === r.id) ? rs.map((x) => (x.id === r.id ? r : x)) : [r, ...rs]) : rs))
+    setRows((rs) => (rs ? (rs.some((x) => x.id === r.id) ? rs.map((x) => (x.id === r.id ? { ...x, ...r } : x)) : [r, ...rs]) : rs))
     setTick((t) => t + 1)
   }
   const onDeleted = (id: string) => {
@@ -275,6 +276,11 @@ function KanbanBoard({ projectId, collection, blueprint, refreshKey, statusField
                             )}
                           </div>
                           {sub && <p className="mt-1 truncate text-xs text-muted-foreground">{sub}</p>}
+                          {r._sample === true && (
+                            <div className="mt-1.5">
+                              <SampleBadge record={r} />
+                            </div>
+                          )}
                           <div className="mt-2.5 flex items-center justify-between gap-2">
                             {moneyField && toNumber(r[moneyField.key]) !== null ? (
                               <span className="text-[12.5px] font-semibold tabular text-foreground">{formatMoney(r[moneyField.key], currency)}</span>

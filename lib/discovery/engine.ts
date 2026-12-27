@@ -1,8 +1,10 @@
 /**
  * Adaptive project discovery: raw idea (+ prior answers + current spec) → updated ProjectSpec,
  * what is known/missing, completeness and the next 2–4 highest-value questions.
- * One structured LLM call per round (gpt-4.1 via the server key); heuristic fallback on failure.
+ * One structured LLM call per round (lib/ai-provider.ts model via the server key); heuristic fallback on failure.
  */
+import { BACKUP_MODEL, isAuthError } from '@/lib/ai-provider'
+import { modelAttempts, providerErrorText } from '@/lib/model-fallback'
 import { getModelClient, type LLMModel } from '@/lib/models'
 import {
   discoveryQuestionSchema,
@@ -29,7 +31,7 @@ import {
 
 export { SKIPPED_ANSWER, MAX_ROUNDS } from './heuristics'
 
-const DISCOVERY_MODEL: LLMModel = { id: 'gpt-4.1', provider: 'EvoStack', providerId: 'openai', name: 'Asta' }
+const DISCOVERY_MODEL: LLMModel = BACKUP_MODEL
 const LLM_TIMEOUT_MS = 48_000
 
 /** Mirrors DiscoveryResponse (no optional fields — OpenAI strict structured outputs). */
@@ -74,7 +76,7 @@ Each round you get the idea, the current spec (or none), every answer so far and
 8. completeness (0–100) = how much of what matters for the build is CONFIRMED by the user (idea + answers), not guessed. A one-line idea is usually 20–40; each answered round adds meaningfully; ≥ 80 means ready to build.
 9. done = true when completeness ≥ 80, OR 3+ rounds have been answered, OR the user says to skip / just build. When done, questions = [].
 10. Spec quality: features 6–10 with honest priority (must = launch-critical); entities 3–8 singular nouns = database tables (Product, Order, Raffle Entry…); workflows 2–6 (trigger = event, outcome = automated result); integrations = lowercase provider/service slugs, never payment methods (UPI + cards in India → razorpay; card payments elsewhere → stripe; plus email, sms, whatsapp, google-calendar, shiprocket…); pages 4–8 = PUBLIC website pages only (the admin dashboard / Control Center is generated separately — never list it as a page, feature or form); brand.colors = 2–4 hex colors that fit the brand; audience.operators = dashboard roles (Owner, Store manager…); constraints = hard requirements (region, currency, language, legal).
-11. brief: a rich, generation-ready brief for the website generator (plain text with short headings, ≤ 450 words): what it is and for whom; a page-by-page plan with the key sections of each page; the forms for key actions with their fields (they submit to the backend and appear in the dashboard — e.g. checkout/order, raffle entry, reservation, appointment, lead); core features; brand tone, style and colors; concrete content (real-sounding product/service names, prices in the right currency, locations). No lorem ipsum, no placeholders.`
+11. brief: a rich, generation-ready brief for the website generator (plain text with short headings, ≤ 450 words): what it is and for whom; the content that has to be on the site, as an unordered checklist; the forms for key actions with their fields (they submit to the backend and appear in the dashboard — e.g. checkout/order, raffle entry, reservation, appointment, lead); core features; brand personality in one line; concrete content (real-sounding product/service names, prices in the right currency, locations). No lorem ipsum, no placeholders. Three designers with opposite styles work from this same brief, so never prescribe a layout, section order, fonts, colors or visual style — except what the user explicitly asked for, which goes under the heading "Requested by the client".`
 
 function buildPrompt(req: DiscoveryRequest, round: number, answeredRounds: number, forceDone: boolean, justBuild: boolean): string {
   const answers = req.answers.length
@@ -298,21 +300,32 @@ export async function runDiscovery(req: DiscoveryRequest): Promise<DiscoveryResp
     justBuild: saysJustBuild(req.idea, answers),
     answeredCount: answers.filter((a) => a.answer.trim() && a.answer !== SKIPPED_ANSWER).length,
   }
-  try {
-    const { object } = await generateObject({
-      model: getModelClient(DISCOVERY_MODEL, {}) as LanguageModel,
-      schema: discoveryLLMSchema,
-      schemaName: 'discovery_round',
-      system: SYSTEM,
-      prompt: buildPrompt(request, ctx.round, answeredRounds, ctx.forceDone, ctx.justBuild),
-      temperature: 0.3,
-      maxOutputTokens: 4000,
-      maxRetries: 1,
-      abortSignal: AbortSignal.timeout(LLM_TIMEOUT_MS),
-    })
-    return finalize(object, request, ctx)
-  } catch (error) {
-    console.warn('[discovery] LLM round failed, using heuristic fallback:', error instanceof Error ? error.message : error)
-    return heuristicResponse(request, ctx)
+  // GPT-4.1 first (this route has 60 s), then the design model: one exhausted model must not silently
+  // downgrade every project to the generic heuristic spec. All attempts share one budget
+  // (the route allows 60 s).
+  const deadline = Date.now() + LLM_TIMEOUT_MS
+  const prompt = buildPrompt(request, ctx.round, answeredRounds, ctx.forceDone, ctx.justBuild)
+  for (const attempt of modelAttempts(DISCOVERY_MODEL, {})) {
+    const remaining = deadline - Date.now()
+    if (remaining < 8_000) break
+    try {
+      const { object } = await generateObject({
+        model: getModelClient(attempt.model, attempt.config) as LanguageModel,
+        schema: discoveryLLMSchema,
+        schemaName: 'discovery_round',
+        system: SYSTEM,
+        prompt,
+        temperature: 0.3,
+        maxOutputTokens: 4000,
+        maxRetries: attempt.fallback ? 0 : 1,
+        abortSignal: AbortSignal.timeout(remaining),
+      })
+      return finalize(object, request, ctx)
+    } catch (error) {
+      console.warn(`[discovery] ${attempt.model.providerId}/${attempt.model.id} round failed:`, providerErrorText(error))
+      if (isAuthError(error)) break
+    }
   }
+  console.warn('[discovery] no model answered, using heuristic fallback')
+  return heuristicResponse(request, ctx)
 }

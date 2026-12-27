@@ -1,5 +1,12 @@
+import { isAuthError, providerFailureMessage } from '@/lib/ai-provider'
+import { artDirection } from '@/lib/art-direction'
+import { candidateAttempts, type CandidateSlot } from '@/lib/candidate-models'
+import { compareAll, DIVERSITY_DIMENSIONS, TOO_SIMILAR, type DiversityPair } from '@/lib/design-diversity'
 import { createRateLimitResponse } from '@/lib/api-errors'
 import { Duration } from '@/lib/duration'
+import { formatFiles, formatSource } from '@/lib/format-source'
+import { modelAttempts } from '@/lib/model-fallback'
+import { addUsage, describeUsage, type ModelUsage } from '@/lib/model-usage'
 import { getModelClient, LLMModel, LLMModelConfig, modelRejection, hasOwnApiKey, sanitizeModelParams } from '@/lib/models'
 import { projectSpecSchema, type ProjectSpec } from '@/lib/platform/types'
 import { getUserId } from '@/lib/server-auth'
@@ -12,11 +19,11 @@ import {
   VariantId,
   TournamentEvent,
   verdictSchema,
-  battleAttempts,
-  pickJudge,
+  DESIGN_CRITERIA,
+  judgeAttempts,
   publicModel,
-  JUDGE_RETRY,
   type BattleModel,
+  type DesignCriteria,
   type CandidateModel,
   type Verdict,
 } from '@/lib/tournament'
@@ -121,7 +128,8 @@ export async function POST(req: Request) {
   // A malformed spec degrades to a spec-less run instead of failing a paid build.
   const spec = body.spec == null ? null : projectSpecSchema.safeParse(body.spec)
   args.spec = spec && spec.success ? spec.data : null
-  args.battle = body.battle === true
+  // Each direction has its own model slot. Only a user's own key replaces the lineup with their model.
+  args.battle = body.battle === true || !hasOwnApiKey(body.config as LLMModelConfig)
   // Battle mode ignores the client model (server lineup); otherwise reject non-allowlisted models up front.
   if (!args.battle) {
     const rejected = modelRejection(body.model, body.config as LLMModelConfig)
@@ -201,6 +209,45 @@ function subscribe(job: TournamentJob) {
   return new Response(stream, { headers: { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache, no-transform', Connection: 'keep-alive' } })
 }
 
+/** Last thing the model reads. Stated only earlier, it got lost and Vivid came back as one giant page. */
+const PROJECT_STRUCTURE = 'Project structure (required, or the answer is rejected): for a web project, code holds only a short entry page that imports and composes the sections. Every section is its own complete component file in files under components/ (for example components/Hero.tsx), and content lives in a data/ file. Never write the sections inside the entry page. Working software matters as much as the look: complete every requested function, including its empty, error and success states, before adding decoration. This rule does not apply to Python apps.'
+
+async function formatted(fragment: FragmentSchema): Promise<FragmentSchema> {
+  const files = await formatFiles(fragment.files ?? [])
+  return { ...fragment, code: await formatSource(fragment.file_path, fragment.code), files }
+}
+
+const labelOf = (id: VariantId) => VARIANTS.find((v) => v.id === id)?.label ?? id
+
+const DIMENSION_FIX: Record<(typeof DIVERSITY_DIMENSIONS)[number], string> = {
+  typography: 'the same fonts', color: 'the same color families', layout: 'the same layout and shape vocabulary',
+  hero: 'the same hero composition', sections: 'the same sections in the same order', copy: 'similar headlines',
+}
+
+/** Tells the studio what it has in common with the other one, without showing the other design. */
+function duplicateReason(pair: DiversityPair<VariantId>): string {
+  const shared = DIVERSITY_DIMENSIONS.filter((key) => pair.dimensions[key] >= 0.6).map((key) => DIMENSION_FIX[key])
+  return `another studio delivered almost the same design: ${shared.join(', ') || 'the same overall composition'}. Start again from a different skeleton of your own design system, with another section order, hero and way of showing the offer. Keep all required content and functions.`
+}
+
+/** Measured duplication costs polish. In a matching pair, the design that strayed further from its own direction pays. */
+function penaltyFor(id: VariantId, pairs: DiversityPair<VariantId>[], scores: { id: VariantId; adherence: number }[]): number {
+  const adherence = (other: VariantId) => scores.find((s) => s.id === other)?.adherence ?? 0
+  const worst = Math.max(0, ...pairs.filter((pair) => pair.tooSimilar && (pair.a === id || pair.b === id))
+    .filter((pair) => adherence(id) <= adherence(pair.a === id ? pair.b : pair.a))
+    .map((pair) => pair.overall))
+  return worst ? Math.round(Math.min(0.4, 0.1 + (worst - TOO_SIMILAR)) * 100) / 100 : 0
+}
+
+function describeDiversity(pairs: DiversityPair<VariantId>[]): string {
+  const closest = [...pairs].sort((a, b) => b.overall - a.overall)[0]
+  if (!closest) return ''
+  const percent = Math.round(closest.overall * 100)
+  return closest.tooSimilar
+    ? `Measured from the code: ${labelOf(closest.a)} and ${labelOf(closest.b)} are too alike (${percent}% similar).`
+    : `Measured from the code: the closest two designs, ${labelOf(closest.a)} and ${labelOf(closest.b)}, are ${percent}% similar.`
+}
+
 type Outcome = { id: VariantId; fragment: FragmentSchema | null; error: string | null; model: CandidateModel | null }
 
 const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e ?? 'unknown error')).slice(0, 600)
@@ -239,17 +286,30 @@ async function runJob(job: TournamentJob, args: RunArgs) {
     const modelParams = sanitizeModelParams(config) // never spread raw client config into SDK calls
     const userModel: BattleModel = { id: model.id, name: model.name, provider: model.provider, providerId: model.providerId }
     const baseSystem = toPrompt(template, spec)
+    // Finished candidates so far: a new one is compared with them before it is accepted.
+    const finished = new Map<VariantId, FragmentSchema>()
     const competitorIds = new Set<string>()
 
     const tasks = VARIANTS.map(async (variant): Promise<Outcome> => {
       const seed = args.seedCandidates?.[variant.id]
       if (seed) {
+        finished.set(variant.id, seed)
         send({ type: 'candidate_done', id: variant.id, fragment: seed })
         return { id: variant.id, fragment: seed, error: null, model: null }
       }
-      const attempts: BattleModel[] = battle ? battleAttempts(variant.id) : [{ ...userModel, temperature: variant.temperature }]
+      // Battle: the server lineup. Otherwise the user's model first, then the same provider's backup.
+      const chosen = battle ? [] : modelAttempts(userModel, config)
+      const attempts: (BattleModel & Pick<CandidateSlot, 'effort'>)[] = (battle ? candidateAttempts(variant.id) : chosen.map((attempt) => attempt.model))
+        .map((slot) => ({ ...slot, temperature: variant.temperature }))
       let lastError = 'unknown error'
       let lastModel: CandidateModel | null = null
+      let note: string | undefined
+      let retried = false
+      let redesigned = false
+      // A valid design that was sent back for being too similar; still better than no design.
+      let spare: { fragment: FragmentSchema; model: CandidateModel } | null = null
+      let rejection = ''
+      let usage: ModelUsage | null = null
       for (let i = 0; i < attempts.length; i++) {
         const slot = attempts[i]
         const shown = publicModel(slot)
@@ -261,18 +321,19 @@ async function runJob(job: TournamentJob, args: RunArgs) {
           label: variant.label,
           sigil: variant.sigil,
           model: shown,
-          ...(i > 0 ? { note: `${attempts[i - 1].name} failed — switched to ${slot.name}.` } : {}),
+          ...(note ? { note } : {}),
         })
         try {
-          const client = battle ? getModelClient(slot, {}) : getModelClient(model, config)
+          const client = battle ? getModelClient(slot, {}) : getModelClient(chosen[i].model, chosen[i].config)
           const result = streamObject({
             model: client as LanguageModel,
             schema: generatedFragmentSchema,
-            system: `${baseSystem}\n\nDesign direction for this specimen: ${variant.systemSuffix}`,
+            system: `${baseSystem}\n\n${artDirection(variant.id)}\n\n${PROJECT_STRUCTURE}${rejection ? `\n\nYour previous answer was rejected: ${rejection}\nReturn the complete project again with that fixed.` : ''}`,
             messages,
-            maxRetries: battle ? 1 : 0,
+            maxRetries: battle ? 3 : 0, // spaced 2, 4, 8 s: "overloaded" answers usually clear in seconds
             ...(battle ? {} : modelParams),
-            temperature: slot.temperature ?? variant.temperature,
+            temperature: slot.temperature ?? variant.temperature, // reasoning models ignore it (lib/models.ts)
+            ...(slot.effort && slot.providerId === 'openai' ? { providerOptions: { openai: { reasoningEffort: slot.effort } } } : {}),
             abortSignal: job.abort.signal,
           })
           let last: any = undefined
@@ -280,15 +341,52 @@ async function runJob(job: TournamentJob, args: RunArgs) {
             last = partial
             send({ type: 'candidate_chunk', id: variant.id, fragment: partial, model: shown })
           }
-          const final = assertGeneratedFragment((await result.object) ?? last)
-          send({ type: 'candidate_done', id: variant.id, fragment: final, model: shown })
-          return { id: variant.id, fragment: final, error: null, model: shown }
+          usage = addUsage(usage, slot.id, await Promise.resolve(result.usage).catch(() => null))
+          const output = (await result.object) ?? last
+          let final: FragmentSchema
+          try { final = await formatted(assertGeneratedFragment(output)) } catch (invalid) {
+            console.warn(`[tournament] ${variant.id} rejected output files: ${[output?.file_path, ...(output?.files ?? []).map((f: any) => f?.file_path)].join(', ').slice(0, 400)}`)
+            throw invalid
+          }
+          const served: CandidateModel = { ...shown, servedId: (await Promise.resolve(result.response).catch(() => null))?.modelId, usage }
+          console.log(`[tournament] ${variant.id} designed by ${slot.providerId}/${slot.id} (served: ${served.servedId ?? 'not reported'})${i > 0 ? ` — FALLBACK, ${attempts[0].id} was configured` : ''}; ${describeUsage(usage)}`)
+          // Two designs that measure as the same page: send this one back once, with the reasons.
+          const twin = compareAll([...finished].map(([id, fragment]) => ({ id, fragment })).concat({ id: variant.id, fragment: final }))
+            .filter((pair) => pair.b === variant.id && pair.tooSimilar)
+            .sort((a, b) => b.overall - a.overall)[0]
+          if (twin) console.warn(`[diversity] ${variant.id} vs ${twin.a}: ${twin.overall} (limit ${TOO_SIMILAR}) ${JSON.stringify(twin.dimensions)}${redesigned ? ' — kept after one redesign' : ''}`)
+          if (twin && !redesigned && Date.now() - startedAt < (maxDuration - 150) * 1000) {
+            redesigned = true
+            spare = { fragment: final, model: served }
+            rejection = duplicateReason(twin)
+            note = `Too close to ${labelOf(twin.a)} — designing it again.`
+            i--
+            continue
+          }
+          finished.set(variant.id, final)
+          send({ type: 'candidate_done', id: variant.id, fragment: final, model: served })
+          return { id: variant.id, fragment: final, error: null, model: served }
         } catch (e) {
-          lastError = errorText(e)
+          lastError = (hasOwnApiKey(config) && !battle ? null : providerFailureMessage(e, slot.name, slot.providerId)) ?? errorText(e)
           console.warn(`[tournament] ${variant.id} on ${slot.providerId}/${slot.id} failed: ${lastError.slice(0, 200)}`)
+          // A rejected key fails for every model of that provider: skip them, report it when none is left.
+          if (isAuthError(e)) while (attempts[i + 1]?.providerId === slot.providerId) attempts.splice(i + 1, 1)
           // Fall back only while there is room for a full second generation.
           if (job.abort.signal.aborted || Date.now() - startedAt > (maxDuration - 120) * 1000) break
+          // The model answered but the project was malformed: ask it once more before changing models.
+          if (battle && !retried && !providerFailureMessage(e, slot.name)) {
+            retried = true
+            rejection = lastError
+            note = `${slot.name} returned an incomplete project — trying again.`
+            i--
+          } else if (attempts[i + 1]) note = `${slot.name} failed — switched to ${attempts[i + 1].name}.`
         }
+      }
+      if (spare && !job.abort.signal.aborted) {
+        console.warn(`[diversity] ${variant.id} redesign failed (${lastError.slice(0, 120)}) — keeping its first design`)
+        finished.set(variant.id, spare.fragment)
+        send({ type: 'candidate_done', id: variant.id, ...spare })
+        return { id: variant.id, fragment: spare.fragment, error: null, model: spare.model }
       }
       send({ type: 'candidate_error', id: variant.id, error: lastError, ...(lastModel ? { model: lastModel } : {}) })
       return { id: variant.id, fragment: null, error: lastError, model: lastModel }
@@ -298,6 +396,9 @@ async function runJob(job: TournamentJob, args: RunArgs) {
     if (job.abort.signal.aborted) return
     const successful = results.filter((r) => r.fragment && !r.error)
     if (successful.length === 0) return
+    const byModel = new Map<string, string[]>()
+    for (const r of successful) if (r.model) byModel.set(r.model.id, [...(byModel.get(r.model.id) ?? []), r.id])
+    console.log(`[tournament] models used: ${[...byModel].map(([id, who]) => `${id} → ${who.join(' + ')}`).join('; ') || 'saved candidates'}`)
 
     send({ type: 'verdict', verdict: await judge(job, successful, briefText(messages, spec), competitorIds) })
   } catch (error) {
@@ -309,9 +410,14 @@ async function runJob(job: TournamentJob, args: RunArgs) {
   }
 }
 
-/** Neutral judge (not a competitor when possible) → one retry on gpt-4.1 → provisional verdict with null scores. Never fabricates numbers. */
+/** Neutral judge (not a competitor when possible) → the provider's other model → provisional verdict with null scores. Never fabricates numbers. */
 async function judge(job: TournamentJob, successful: Outcome[], brief: string, competitorIds: Set<string>): Promise<Verdict> {
-  const prompt = `You are the chief editor of a tournament that judges competing implementations of a user brief. Score each candidate 0–1 on three axes: clarity (is the code coherent, readable, and likely to run), fit (does it match the brief — including real working forms for the key actions when the brief needs them), polish (is the visual / structural craft strong). Composite is the mean. Pick exactly one winner among the listed candidates. Be terse and editorial.
+  const prompt = `You are the chief editor of a tournament that judges competing implementations of a user brief. Each candidate was assigned a different design direction; judge it against ITS OWN direction, not against the others' taste. Score 0–1 on every criterion of the schema, using the source as evidence: clarity (is the code coherent and likely to run), completeness (required content and real working forms), adherence to the assigned direction, and the design criteria. Use the whole range and do not give a direction an advantage because of its style. Conventional, template-like pages score low on identity and layout even when they are tidy. Compare the candidates with each other: a candidate that repeats another's composition loses points on layout, composition and components; sharing required functions or content is not repetition. Pick exactly one winner among the listed candidates. Be terse and editorial.
+
+ASSIGNED DIRECTIONS
+- MINIMAL (Minimalist): few quiet sections, one sans family, neutral ground with one accent, hairlines, exact and useful.
+- RICH (Editorial): magazine spreads on changing asymmetric grids, display serif, rules, captions, pull quotes, deep inks, narrative.
+- PLAYFUL (Vivid): clashing saturated color fields, very heavy sans, unequal and rotated shapes, interactive and loud.
 
 USER BRIEF:
 ${brief}
@@ -327,22 +433,26 @@ code:
 ${fragmentSourceText(f).slice(0, 60_000)}`
 }).join('\n\n')}`
 
-  // Neutral seat first, then exactly one retry on gpt-4.1.
-  const attempts = [pickJudge(competitorIds), JUDGE_RETRY]
+  const diversity = compareAll(successful.map((r) => ({ id: r.id, fragment: r.fragment! })))
+  const measured = diversity.length ? `\n\nMEASURED SIMILARITY OF THE SOURCES (0 = nothing in common, 1 = same design; ${TOO_SIMILAR} and above counts as duplication)\n${diversity.map((pair) => `${pair.a} / ${pair.b}: ${pair.overall} (${DIVERSITY_DIMENSIONS.map((key) => `${key} ${pair.dimensions[key]}`).join(', ')})`).join('\n')}` : ''
+  const diversityNote = describeDiversity(diversity)
+
+  // Neutral seat first, then the provider's other model.
+  const attempts = judgeAttempts(competitorIds)
   const ids = new Set(successful.map((r) => r.id))
   const clamp = (n: unknown) => typeof n === 'number' && Number.isFinite(n) ? Math.min(1, Math.max(0, n)) : 0
   for (const seat of attempts) {
     if (job.abort.signal.aborted) break
     try {
-      const reasoning = /^(gpt-5|o\d)/.test(seat.id)
-      const { object } = await generateObject({
+      const { object, usage } = await generateObject({
         model: getModelClient(seat, {}) as LanguageModel,
         schema: verdictSchema,
-        prompt,
+        prompt: prompt + measured,
         maxRetries: 0,
-        ...(reasoning ? { providerOptions: { openai: { reasoningEffort: 'low' } } } : { temperature: 0.2 }),
+        temperature: 0.2,
         abortSignal: AbortSignal.any([job.abort.signal, AbortSignal.timeout(90_000)]),
       })
+      console.log(`[tournament] judged by ${seat.id}; ${describeUsage(addUsage(null, seat.id, usage))}`)
       const seen = new Set<string>()
       const scores = object.scores
         .filter((s) => {
@@ -351,15 +461,27 @@ ${fragmentSourceText(f).slice(0, 60_000)}`
           return true
         })
         .map((s) => {
-          const clarity = clamp(s.clarity), fit = clamp(s.fit), polish = clamp(s.polish)
-          return { id: s.id, clarity, fit, polish, composite: Math.round(((clarity + fit + polish) / 3) * 1000) / 1000, comment: s.comment }
+          const criteria = Object.fromEntries((['completeness', 'adherence', ...DESIGN_CRITERIA] as const).map((key) => [key, clamp(s[key])])) as DesignCriteria
+          const duplicationPenalty = penaltyFor(s.id, diversity, object.scores)
+          const mean = (values: number[]) => values.reduce((a, b) => a + b, 0) / values.length
+          const round = (n: number) => Math.round(n * 1000) / 1000
+          const clarity = clamp(s.clarity)
+          const fit = round(mean([criteria.completeness, criteria.adherence]))
+          const polish = round(Math.max(0, mean(DESIGN_CRITERIA.map((key) => criteria[key])) - duplicationPenalty))
+          return {
+            id: s.id, clarity, fit, polish, composite: round((clarity + fit + polish) / 3), criteria,
+            ...(duplicationPenalty ? { duplicationPenalty } : {}),
+            comment: duplicationPenalty ? `${s.comment} Loses ${duplicationPenalty} polish for repeating another candidate.` : s.comment,
+          }
         })
+      if (scores.length) console.log(`[judge] ${seat.id}: ${scores.map((s) => `${s.id} ${s.composite} (adherence ${s.criteria.adherence}, layout ${s.criteria.layout})`).join('; ')} | ${diversityNote}`)
       if (!scores.length) throw new Error('Judge returned no scores for the finished candidates.')
       // Winner = highest recomputed composite; the judge's own pick breaks ties.
       const best = scores.reduce((a, b) => (b.composite > a.composite || (b.composite === a.composite && b.id === object.winnerId) ? b : a))
-      return { winnerId: best.id, reasoning: object.reasoning, scores, provisional: false, judge: publicModel(seat) }
+      return { winnerId: best.id, reasoning: object.reasoning, scores, provisional: false, judge: publicModel(seat), diversity, diversityNote }
     } catch (e) {
       console.warn(`[tournament] judge ${seat.id} failed: ${errorText(e).slice(0, 200)}`)
+      if (isAuthError(e)) break
     }
   }
   return {
@@ -368,5 +490,7 @@ ${fragmentSourceText(f).slice(0, 60_000)}`
     scores: successful.map((r) => ({ id: r.id, clarity: null, fit: null, polish: null, composite: null, comment: 'Not judged — judge unavailable.' })),
     provisional: true,
     judge: null,
+    diversity,
+    diversityNote,
   }
 }

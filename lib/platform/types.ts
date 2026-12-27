@@ -182,7 +182,8 @@ export const blueprintSchema = z.object({
   workflows: z.array(workflowSchema),
   settings: z.array(settingSchema),
 })
-export type Blueprint = z.infer<typeof blueprintSchema>
+/** `formAliases`: website form key → collection that stores it, when the business uses another word (reservations → bookings). */
+export type Blueprint = z.infer<typeof blueprintSchema> & { formAliases?: Record<string, string> }
 
 export type SeedData = Record<string, Record<string, unknown>[]> // collection key → rows
 
@@ -208,9 +209,23 @@ export type PlatformMeta = {
   blueprint: Blueprint
   createdAt: string
 }
-export type MetricValue = { key: string; label: string; value: number; format: Metric['format']; icon: string }
+/** `basis` says which records count, when it is not simply all of them. */
+export type MetricValue = { key: string; label: string; value: number; format: Metric['format']; icon: string; basis?: string }
 export type ChartSeries = { key: string; label: string; kind: Chart['kind']; points: { x: string; y: number }[] }
 export type MetricsResponse = { metrics: MetricValue[]; charts: ChartSeries[] }
+
+/** Where a record stands, and whether it was paid, is the owner's to say: a visitor cannot send an order in as paid. */
+export function websiteMaySet(c: Pick<Collection, 'statusField'>, f: Field): boolean {
+  return f.publicWritable && f.key !== c.statusField && !/(^|_)paid(_|$)|payment_(status|state)/.test(f.key)
+}
+
+/** The amount that stands for a record: its total before a subtotal, a fee or a unit price. */
+export function mainMoneyField(fields: Field[], has: (f: Field) => boolean = () => true): Field | undefined {
+  const money = fields.filter((f) => f.type === 'money' && has(f))
+  return money.find((f) => /(^|_)total/.test(f.key))
+    ?? money.find((f) => /amount|price|value|revenue|budget/.test(f.key))
+    ?? money[0]
+}
 
 /** Identifier guard shared by DB + blueprint sanitizer. */
 export const IDENT = /^[a-z][a-z0-9_]{0,39}$/

@@ -6,7 +6,7 @@
  * a self-contained stylesheet (keyframes + light/dark tone variables) and small UI atoms.
  */
 import { Button } from '@/components/ui/button'
-import type { Blueprint, Collection, Field, RecordRow } from '@/lib/platform/types'
+import { mainMoneyField, type Blueprint, type Collection, type Field, type RecordRow } from '@/lib/platform/types'
 import { cn } from '@/lib/utils'
 import { Plus } from 'lucide-react'
 import * as React from 'react'
@@ -434,8 +434,42 @@ export function StatusPill({ value, className }: { value: unknown; className?: s
   )
 }
 
+/** Marks a record that came from "Load sample data" or a test submission. */
+export function SampleBadge({ record }: { record: RecordRow | null | undefined }) {
+  if (!record?._sample) return null
+  return <span className="inline-flex shrink-0 items-center rounded border border-amber-500/40 bg-amber-500/10 px-1.5 py-px text-[10px] font-medium text-foreground">Sample</span>
+}
+
 export function ToneDot({ value, className }: { value: unknown; className?: string }) {
   return <span data-tone={toneFor(value)} className={cn('evo-tone evo-dot inline-block size-2 shrink-0 rounded-full', className)} aria-hidden />
+}
+
+/** Calendar and board pages can also be read as a plain list of every record. */
+export type ListSwitch = { kind: 'calendar' | 'kanban'; list: boolean; setList: (list: boolean) => void }
+export const ListSwitchContext = React.createContext<ListSwitch | null>(null)
+
+function ListToggle() {
+  const view = React.useContext(ListSwitchContext)
+  if (!view) return null
+  const option = (list: boolean, label: string) => (
+    <button
+      type="button"
+      aria-pressed={view.list === list}
+      onClick={() => view.setList(list)}
+      className={cn(
+        'h-7 rounded-md px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+        view.list === list ? 'bg-background text-foreground shadow-sm' : 'text-muted-foreground hover:text-foreground',
+      )}
+    >
+      {label}
+    </button>
+  )
+  return (
+    <div className="flex items-center rounded-lg border bg-muted/60 p-px" role="group" aria-label="View">
+      {option(false, view.kind === 'calendar' ? 'Calendar' : 'Board')}
+      {option(true, 'List')}
+    </div>
+  )
 }
 
 export function ModuleHeader({
@@ -463,6 +497,7 @@ export function ModuleHeader({
       </div>
       <div className="flex items-center gap-2">
         {children}
+        <ListToggle />
         <Button size="sm" onClick={onCreate} className="gap-1.5">
           <Plus className="size-3.5" strokeWidth={2.25} />
           New {lowerNoun(collection.singular || 'record')}
@@ -502,8 +537,7 @@ export function dateFieldOf(collection: Collection): Field | null {
 }
 
 export function moneyFieldOf(collection: Collection): Field | null {
-  const money = collection.fields.filter((f) => f.type === 'money')
-  return money.find((f) => f.showInTable) ?? money[0] ?? null
+  return mainMoneyField(collection.fields) ?? null
 }
 
 export function tableFieldsOf(collection: Collection): Field[] {
@@ -612,24 +646,30 @@ export function loadRelationOptions(projectId: string, blueprint: Blueprint, tar
   if (hit && !force && Date.now() - hit.at < 30_000) return hit.promise
   const promise = apiFetch<ListResponse>(`${recordsUrl(projectId, target)}?limit=200`)
     .then((r) => (Array.isArray(r?.rows) ? r.rows : []).map((row) => ({ id: String(row.id), label: titleOf(col, row) })))
-    .catch(() => [] as RelOption[])
   relationCache.set(key, { at: Date.now(), promise })
+  promise.catch(() => relationCache.delete(key)) // a failure is never cached
   return promise
 }
 
 /** Options for one relation target (FieldInput). */
 export function useRelationOptions(projectId: string | undefined, blueprint: Blueprint | undefined, target: string | null | undefined) {
   const [opts, setOpts] = React.useState<RelOption[] | null>(null)
+  const [failed, setFailed] = React.useState(false)
+  const [attempt, setAttempt] = React.useState(0)
   React.useEffect(() => {
     if (!projectId || !target || !blueprint) return
     let alive = true
     // Cached for 30 s, so a new blueprint object identity doesn't refetch.
-    loadRelationOptions(projectId, blueprint, target).then((o) => alive && setOpts(o))
+    loadRelationOptions(projectId, blueprint, target).then((o) => {
+      if (!alive) return
+      setOpts(o)
+      setFailed(false)
+    }, () => alive && setFailed(true))
     return () => {
       alive = false
     }
-  }, [projectId, blueprint, target])
-  return opts
+  }, [projectId, blueprint, target, attempt])
+  return { opts, failed, retry: () => setAttempt((n) => n + 1) }
 }
 
 /** id → label maps for every relation field in `fields` (TableModule / Kanban). */
@@ -643,7 +683,7 @@ export function useRelationLabels(projectId: string, blueprint: Blueprint, field
     const force = lastRefresh.current !== refreshKey // live update → re-resolve labels
     lastRefresh.current = refreshKey
     const pairs = targets.split('|').map((p) => p.split(':') as [string, string])
-    Promise.all(pairs.map(([, target]) => loadRelationOptions(projectId, blueprint, target, force))).then((all) => {
+    Promise.all(pairs.map(([, target]) => loadRelationOptions(projectId, blueprint, target, force).catch(() => []))).then((all) => {
       if (!alive) return
       const next: Record<string, Record<string, string>> = {}
       // Seeds/website forms may reference by title instead of id — resolve both.

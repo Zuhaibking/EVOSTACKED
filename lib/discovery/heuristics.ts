@@ -333,7 +333,7 @@ export function specToBrief(spec: ProjectSpec): string {
     `Customers (public website): ${spec.audience.customers.join(', ') || 'general visitors'}`,
     `Operators (admin dashboard): ${spec.audience.operators.join(', ') || 'owner'}`,
     '',
-    'Pages:',
+    'Content to cover, in any order:',
     ...spec.pages.map((p) => `- ${p}`),
     '',
     'Key forms (submit to the backend and appear in the dashboard):',
@@ -347,7 +347,7 @@ export function specToBrief(spec: ProjectSpec): string {
     ...(spec.workflows.length ? ['Workflows:', ...spec.workflows.map((w) => `- ${w.name}: when ${w.trigger} → ${w.outcome}`)] : []),
     ...(spec.integrations.length ? [`Integrations: ${spec.integrations.join(', ')}`] : []),
     '',
-    `Brand: ${spec.brand.tone}. Style: ${spec.brand.style}.${spec.brand.colors.length ? ` Colors: ${spec.brand.colors.join(', ')}.` : ''}`,
+    `Brand personality: ${spec.brand.tone}.`,
     ...(spec.constraints.length ? ['Constraints:', ...spec.constraints.map((c) => `- ${c}`)] : []),
     'Use realistic, specific copy (real product/service names, prices, locations); no lorem ipsum.',
   ]

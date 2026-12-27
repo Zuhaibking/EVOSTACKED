@@ -2,9 +2,12 @@ import { IMAGE_UA, isSafeImageUrl, type ImageCandidate } from './images-shared'
 
 const OPENVERSE = 'https://api.openverse.org/v1/images/'
 
+/** Set by a 429: until then every search goes straight to the next source instead of being refused. */
+let pausedUntil = 0
+
 export async function searchOpenverse(query: string, signal?: AbortSignal): Promise<ImageCandidate[]> {
   const q = query.trim()
-  if (!q) return []
+  if (!q || Date.now() < pausedUntil) return []
   const url = `${OPENVERSE}?${new URLSearchParams({
     q,
     page_size: '20',
@@ -20,6 +23,11 @@ export async function searchOpenverse(query: string, signal?: AbortSignal): Prom
     })
     if (!res.ok) {
       console.warn(`[images] openverse http ${res.status}`)
+      if (res.status === 429) {
+        const seconds = Math.min(Math.max(Number(res.headers.get('retry-after')) || 60, 10), 600)
+        pausedUntil = Date.now() + seconds * 1000
+        console.warn(`[images] openverse paused for ${seconds}s (rate limit)`)
+      }
       return []
     }
     const data: unknown = await res.json()

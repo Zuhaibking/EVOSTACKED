@@ -184,7 +184,7 @@ function runAction(ctx: Ctx, wf: Workflow, action: Action, src: Collection, rec:
       const data = mapFields(src, rec, target)
       if (action.field && action.value !== null && action.value !== undefined && target.fields.some((f) => f.key === action.field)) {
         data[action.field] = interpolate(ctx, action.value, src, rec)
-      }
+      } else Object.assign(data, mappedValues(ctx, action.value, src, rec, target))
       const v = validateRecord(target, data, { mode: 'create', lenient: true })
       // People-like targets (have an email) are de-duplicated by email.
       const email = target.fields.find((f) => f.type === 'email' && typeof v.data[f.key] === 'string')
@@ -263,6 +263,21 @@ function related(ctx: Ctx, src: Collection, rec: RecordRow, target: Collection):
   return [...found.values()]
 }
 
+/** `{"name":"{{customer_name}}","spent":"{{total}}"}` → values. A lone placeholder keeps the stored value, so money stays a number. */
+function mappedValues(ctx: Ctx, value: string | null, src: Collection, rec: RecordRow, target: Collection): Record<string, unknown> {
+  let mapping: unknown
+  try { mapping = JSON.parse(value ?? '') } catch { return {} }
+  if (!mapping || typeof mapping !== 'object' || Array.isArray(mapping)) return {}
+  const data: Record<string, unknown> = {}
+  for (const [key, raw] of Object.entries(mapping)) {
+    if (!target.fields.some((f) => f.key === key)) continue
+    const lone = typeof raw === 'string' ? /^\{\{?\s*([a-z][a-z0-9_]*)\s*\}?\}$/.exec(raw.trim())?.[1] : undefined
+    const next = lone && src.fields.some((f) => f.key === lone) ? rec[lone] : typeof raw === 'string' ? interpolate(ctx, raw, src, rec) : raw
+    if (next !== null && next !== undefined && next !== '') data[key] = next
+  }
+  return data
+}
+
 /** Copy values from rec into a new target record: same key, or "<target singular>_<key>" (customer_name → name). */
 function mapFields(src: Collection, rec: RecordRow, target: Collection): Record<string, unknown> {
   const data: Record<string, unknown> = {}
@@ -285,6 +300,8 @@ function mapFields(src: Collection, rec: RecordRow, target: Collection): Record<
 /** "New order from {{customer_name}} · {{total}}" → values (money formatted); also {{id}} {{now}} {{today}}. */
 function interpolate(ctx: Ctx, template: string, c: Collection, rec: RecordRow): string {
   return String(template ?? '')
+    // Money is formatted with its currency, so a symbol typed in front of it would show twice.
+    .replace(/[$£€₹¥]\s*(?=\{\{?\s*([a-z][a-z0-9_]*)\s*\})/g, (symbol, key: string) => c.fields.some((f) => f.key === key && f.type === 'money') ? '' : symbol)
     .replace(/\{\{\s*([a-z][a-z0-9_]*)\s*\}\}|\{([a-z][a-z0-9_]*)\}/g, (_m, a: string | undefined, b: string | undefined) => {
       const key = (a || b) as string
       if (key === 'id') return rec.id

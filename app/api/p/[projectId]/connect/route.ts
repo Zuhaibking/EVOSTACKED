@@ -1,6 +1,6 @@
 import { injectInspectBridge, writePlatformConfig } from '@/lib/inspect-bridge'
 import { getMeta, isValidProjectId } from '@/lib/platform/db'
-import type { PlatformMeta } from '@/lib/platform/types'
+import { platformConfig, requestOrigin } from '@/lib/platform/site-config'
 import { requireUserId } from '@/lib/server-auth'
 import { NotFoundError, Sandbox } from 'e2b'
 import { isWebsiteRequest } from '../_lib/http'
@@ -11,35 +11,6 @@ export const maxDuration = 30
 type Ctx = { params: Promise<{ projectId: string }> }
 
 const SANDBOX_ID = /^[A-Za-z0-9_-]{1,128}$/
-
-/** Public slice of the blueprint the website may target (schema only; mirrors components/fragment-web.tsx). */
-function platformConfig(meta: PlatformMeta, apiBase: string) {
-  return {
-    projectId: meta.projectId,
-    apiBase,
-    appName: meta.appName,
-    collections: meta.blueprint.collections
-      .filter((c) => c.publicCreate || c.publicRead)
-      .map((c) => ({
-        key: c.key,
-        label: c.label,
-        singular: c.singular,
-        publicCreate: c.publicCreate,
-        publicRead: c.publicRead,
-        fields: c.fields.map((f) => ({ key: f.key, label: f.label, type: f.type, options: f.options, publicWritable: f.publicWritable, required: f.required })),
-      })),
-  }
-}
-
-/** Origin the browser used to reach EvoStack (proxy-aware), so the sandboxed site can call back. */
-function requestOrigin(req: Request): string {
-  const url = new URL(req.url)
-  const first = (value: string | null) => (value || '').split(',')[0].trim()
-  const proto = first(req.headers.get('x-forwarded-proto')) || url.protocol.replace(/:$/, '')
-  const host = first(req.headers.get('x-forwarded-host')) || first(req.headers.get('host')) || url.host
-  if (!/^https?$/.test(proto) || !/^[A-Za-z0-9.-]+(:\d{1,5})?$/.test(host)) return url.origin
-  return `${proto}://${host}`
-}
 
 /**
  * POST /api/p/{projectId}/connect  {sbxId} (project owner, who must also own the sandbox)

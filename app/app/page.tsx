@@ -20,7 +20,7 @@ import { Button } from '@/components/ui/button'
 import { useAuth } from '@/lib/auth'
 import { DEFAULT_WEIGHTS, type EvidenceMetrics, type EvidenceWeights } from '@/lib/evidence/types'
 import type { ProjectSpec } from '@/lib/platform/types'
-import { Message, toAISDKMessages, toMessageImage } from '@/lib/messages'
+import { Message, toAISDKMessages, toEditMessages, toMessageImage } from '@/lib/messages'
 import { InspectSelection, toCompleteFragment } from '@/lib/inspect'
 import {
   ProjectPlatform,
@@ -44,13 +44,15 @@ import {
   upsertProject,
 } from '@/lib/projects'
 import { LLMModelConfig } from '@/lib/models'
+import { PRIMARY_MODEL } from '@/lib/ai-provider'
 import modelsList from '@/lib/models.json'
 import { FragmentSchema, fragmentCodeText, fragmentSourceFiles, sameFragmentSource, fragmentSchema as schema } from '@/lib/schema'
 import templates from '@/lib/templates'
 import { VariantId } from '@/lib/tournament'
 import { TournamentSubmitArgs, useTournament } from '@/lib/tournament-client'
 import { ExecutionResult } from '@/lib/types'
-import { createSandbox } from '@/lib/sandbox-client'
+import { createSandbox, isPreviewUnreachable } from '@/lib/sandbox-client'
+import { withCarriedFiles } from '@/lib/carried-files'
 import { DiscoveryPanel } from '@/components/discovery/discovery-panel'
 import { EvidenceBoard } from '@/components/evidence/evidence-board'
 import { DeepPartial } from 'ai'
@@ -59,6 +61,10 @@ import { usePostHog } from 'posthog-js/react'
 import { ReactNode, SetStateAction, useEffect, useRef, useState } from 'react'
 import { useLocalStorage } from 'usehooks-ts'
 import { ArrowUpRight, Check, ChevronDown, Gauge, History, Layers3, Loader2 } from 'lucide-react'
+
+function newRunID(): string {
+  return typeof crypto.randomUUID === 'function' ? crypto.randomUUID() : `r_${Date.now().toString(36)}_${Math.random().toString(36).slice(2)}`
+}
 
 export default function Home() {
   const [chatInput, setChatInput] = useState('')
@@ -69,7 +75,7 @@ export default function Home() {
   const [languageModel, setLanguageModel] = useLocalStorage<LLMModelConfig>(
     'languageModel',
     {
-      model: 'gpt-5',
+      model: PRIMARY_MODEL.id,
     },
   )
 
@@ -114,7 +120,7 @@ export default function Home() {
   })
 
   const defaultModel = filteredModels.find(
-    (model) => model.id === 'gpt-5',
+    (model) => model.id === PRIMARY_MODEL.id,
   ) || filteredModels[0]
 
   const currentModel = filteredModels.find(
@@ -138,7 +144,10 @@ export default function Home() {
   const generationResumeRef = useRef<ProjectRecord | null>(null)
   const [elapsed, setElapsed] = useState(0)
   const skipSaveRef = useRef(true)
-  const skipCandidatePromoteRef = useRef(false)
+  // The candidate whose next promotion into the preview/chat must be skipped (it is already on
+  // screen). Scoped to one candidate: a bare flag set on project load used to linger and swallow the
+  // first real promotion, leaving a blank canvas when the verdict arrived after the previews.
+  const skipCandidatePromoteRef = useRef<VariantId | undefined>(undefined)
   const fragmentRef = useRef(fragment)
   const sandboxGen = useRef(0)
   const chatRequestGen = useRef(-1)
@@ -146,11 +155,22 @@ export default function Home() {
   const chatBaseFragmentRef = useRef<DeepPartial<FragmentSchema> | undefined>(undefined)
   const inspectGen = useRef(0)
   const previewJobs = useRef(new Map<VariantId | 'standalone', AbortController>())
+  /** The version on screen when a follow-up edit started; restored if that edit fails or is canceled. */
+  /** A finished edit whose preview was not reached, kept for Retry. */
+  const builtEditRef = useRef<{ edited: FragmentSchema; projectID?: string; candidateID?: string; messageCount: number } | null>(null)
+  const editRollbackRef = useRef<{
+    candidateID?: VariantId
+    fragment?: DeepPartial<FragmentSchema>
+    result?: ExecutionResult
+    sandboxStatus?: 'ready'
+    messageCount: number
+  } | null>(null)
 
   function cancelPreviews() {
     sandboxGen.current += 1
     chatRequestGen.current = -1
     chatBaseFragmentRef.current = undefined
+    editRollbackRef.current = null
     chatRequestSequence.current += 1
     inspectGen.current += 1
     for (const controller of previewJobs.current.values()) controller.abort()
@@ -199,7 +219,7 @@ export default function Home() {
     promotedIdRef.current = undefined
     setErrorMessage('')
     skipSaveRef.current = true
-    skipCandidatePromoteRef.current = true
+    skipCandidatePromoteRef.current = project.selectedCandidate
     setInspectOpen(false)
     setInspectSelection(null)
     setInspectError('')
@@ -420,58 +440,93 @@ export default function Home() {
         setIsRateLimited(true)
       }
 
-      setErrorMessage(error.message)
-      if (selectedCandidate) tournament.noteSandbox(selectedCandidate, { sandboxStatus: 'error', sandboxError: error.message })
+      // The edit never produced a project: the version that was on screen stays live.
+      // A response cut off mid-stream only reaches the browser as "network error".
+      const reason = /network error|failed to fetch/i.test(error.message)
+        ? 'The edit could not be completed: the answer was incomplete or the connection dropped.'
+        : error.message || 'The edit request failed.'
+      rollbackEdit(`${reason}\nYour previous version is unchanged.`)
     },
     onFinish: async ({ object: generated, error }) => {
-      if (error || !generated || chatRequestGen.current !== sandboxGen.current) return
-      const gen = sandboxGen.current
-      const request = chatRequestSequence.current
-      setIsPreviewLoading(true)
-      setErrorMessage('')
-      posthog.capture('fragment_generated', { template: generated.template })
-      try {
-        const nextResult = await createSandbox({
-          fragment: generated,
-          projectID: storeRef.current?.activeId,
-          candidateID: selectedCandidate,
-          userID: session?.user?.id,
-          teamID: userTeam?.id,
-          accessToken: session?.access_token,
-          model: currentModel,
-          config: languageModel,
-        })
-        if (gen !== sandboxGen.current || chatRequestGen.current !== gen || request !== chatRequestSequence.current) return
-        const nextFragment = ('fragment' in nextResult && nextResult.fragment) || generated
-        if (selectedCandidate) tournament.noteSandbox(selectedCandidate, {
-          fragment: nextFragment,
-          result: nextResult,
-          sandboxStatus: 'ready',
-          sandboxError: undefined,
-        })
-        setCurrentPreview({ fragment: nextFragment, result: nextResult })
-        setMessage({ object: nextFragment, result: nextResult, content: [
-          { type: 'text', text: nextFragment.commentary || '' },
-          { type: 'code', text: fragmentCodeText(nextFragment.code) },
-        ] })
-        setCurrentTab('fragment')
-      } catch (e) {
-        if (gen !== sandboxGen.current || chatRequestGen.current !== gen || request !== chatRequestSequence.current) return
-        const message = e instanceof Error ? e.message : 'Preview failed to start.'
-        setErrorMessage(message)
-        if (selectedCandidate) tournament.noteSandbox(selectedCandidate, { sandboxStatus: 'error', sandboxError: message })
-      } finally {
-        if (gen === sandboxGen.current && chatRequestGen.current === gen && request === chatRequestSequence.current) setIsPreviewLoading(false)
+      if (chatRequestGen.current !== sandboxGen.current) return
+      if (error || !generated) {
+        // An incomplete or invalid project must not leave the preview waiting forever.
+        rollbackEdit('The model returned an incomplete project, so nothing was changed. Retry the edit.')
+        return
       }
+      const previous = editRollbackRef.current
+      posthog.capture('fragment_generated', { template: generated.template })
+      // Models title an edit after the change ("Update Order Button Label"); the project keeps its name.
+      const projectTitle = typeof previous?.fragment?.title === 'string' ? previous.fragment.title.trim() : ''
+      const edited = { ...withCarriedFiles(generated, previous?.fragment), ...(projectTitle ? { title: projectTitle } : {}) }
+      if (previous?.fragment && sameFragmentSource(edited, previous.fragment)) {
+        rollbackEdit('Nothing was changed: the model found this already in the design. Describe what should be different.')
+        return
+      }
+      await previewEdit(edited)
     },
   })
+
+  /** Build the preview of a finished edit and make it the current version. */
+  async function previewEdit(edited: FragmentSchema) {
+    const gen = sandboxGen.current
+    const request = chatRequestSequence.current
+    const previous = editRollbackRef.current
+    setIsPreviewLoading(true)
+    setErrorMessage('')
+    try {
+      const nextResult = await createSandbox({
+        fragment: edited,
+        // The edited source still points at the photos of the version it was made from;
+        // their queries travel with the request so the new preview gets the same images.
+        ...(previous?.result && 'url' in previous.result ? { cachedResult: previous.result } : {}),
+        projectID: storeRef.current?.activeId,
+        candidateID: selectedCandidate,
+        userID: session?.user?.id,
+        teamID: userTeam?.id,
+        accessToken: session?.access_token,
+        model: currentModel,
+        config: languageModel,
+      })
+      if (gen !== sandboxGen.current || chatRequestGen.current !== gen || request !== chatRequestSequence.current) return
+      const nextFragment = ('fragment' in nextResult && nextResult.fragment) || edited
+      // The edit has a working preview of its own: it is now the version to keep.
+      editRollbackRef.current = null
+      if (selectedCandidate) tournament.noteSandbox(selectedCandidate, {
+        fragment: nextFragment,
+        result: nextResult,
+        sandboxStatus: 'ready',
+        sandboxError: undefined,
+      })
+      setCurrentPreview({ fragment: nextFragment, result: nextResult })
+      setMessage({ object: nextFragment, result: nextResult, content: [
+        { type: 'text', text: nextFragment.commentary || '' },
+        { type: 'code', text: fragmentCodeText(nextFragment.code) },
+      ] })
+      setCurrentTab('fragment')
+    } catch (e) {
+      if (gen !== sandboxGen.current || chatRequestGen.current !== gen || request !== chatRequestSequence.current) return
+      const message = e instanceof Error ? e.message : 'Preview failed to start.'
+      if (previous && isPreviewUnreachable(e)) {
+        // Nothing is wrong with the edit, and it is paid for: Retry only builds its preview again.
+        builtEditRef.current = { edited, projectID: storeRef.current?.activeId, candidateID: previous.candidateID, messageCount: previous.messageCount }
+        rollbackEdit(`Your edit is ready, but its preview could not be reached, so the previous version is still shown. Retry opens the edit without generating it again.\n${message}`)
+        return
+      }
+      // The edited project did not pass its preview checks. Showing a dead preview (or the old
+      // one as if it were the edit) would both be wrong: restore the last working version and say why.
+      rollbackEdit(`The edited version failed its preview checks, so your previous version is still shown.\n${message}`)
+    } finally {
+      if (gen === sandboxGen.current && chatRequestGen.current === gen && request === chatRequestSequence.current) setIsPreviewLoading(false)
+    }
+  }
 
   useEffect(() => {
     if (object && isLoading && chatRequestGen.current === sandboxGen.current) {
       const base = chatBaseFragmentRef.current
       const files = new Map((base?.files ?? []).filter((file) => file?.file_path).map((file) => [file!.file_path, file]))
       for (const file of object.files ?? []) if (file?.file_path) files.set(file.file_path, { ...files.get(file.file_path), ...file, file_content: file.file_content ?? files.get(file.file_path)?.file_content })
-      const streamed = { ...base, ...object, ...(files.size ? { files: Array.from(files.values()) } : {}) }
+      const streamed = { ...base, ...object, code: object.code || base?.code, ...(files.size ? { files: Array.from(files.values()) } : {}) }
       setFragment(streamed)
       const content: Message['content'] = [
         { type: 'text', text: streamed.commentary || '' },
@@ -648,8 +703,9 @@ export default function Home() {
   useEffect(() => {
     if (!selectedCandidate || inspectOpenRef.current) return
     if (skipCandidatePromoteRef.current) {
-      skipCandidatePromoteRef.current = false
-      return
+      const skip = skipCandidatePromoteRef.current === selectedCandidate
+      skipCandidatePromoteRef.current = undefined
+      if (skip) return
     }
     const c = tournament.candidates[selectedCandidate]
     if (!c?.fragment || c.status === 'generating') return
@@ -744,23 +800,7 @@ export default function Home() {
         model: languageModel.model,
       })
     } else {
-      if (selectedCandidate) {
-        previewJobs.current.get(selectedCandidate)?.abort()
-        previewJobs.current.delete(selectedCandidate)
-        tournament.noteSandbox(selectedCandidate, { sandboxStatus: 'starting', sandboxError: undefined, result: undefined })
-      }
-      chatBaseFragmentRef.current = fragment
-      chatRequestGen.current = sandboxGen.current
-      chatRequestSequence.current += 1
-      submit({
-        userID: session?.user?.id,
-        teamID: userTeam?.id,
-        messages: toAISDKMessages(updatedMessages),
-        template: currentTemplate,
-        model: currentModel,
-        config: languageModel,
-        ...(shouldUseMorph && fragment ? { currentFragment: fragment } : {}),
-      })
+      submitEdit(updatedMessages)
 
       posthog.capture('chat_submit', {
         template: selectedTemplate,
@@ -789,18 +829,82 @@ export default function Home() {
       startTournament(messages, true)
       return
     }
-    chatBaseFragmentRef.current = fragment
-    chatRequestGen.current = sandboxGen.current
-    chatRequestSequence.current += 1
+    const built = builtEditRef.current
+    if (built && built.projectID === storeRef.current?.activeId && built.candidateID === selectedCandidate && built.messageCount === messages.length) {
+      beginEdit(messages)
+      addMessage({ role: 'assistant', object: built.edited, content: [
+        { type: 'text', text: built.edited.commentary || '' },
+        { type: 'code', text: fragmentCodeText(built.edited.code) },
+      ] })
+      void previewEdit(built.edited)
+      return
+    }
+    submitEdit(messages)
+  }
+
+  /**
+   * One follow-up edit of the project on screen. `runMessages` ends with the request to apply.
+   * The version being edited is remembered first: until the edit has a working preview of its
+   * own, a failure or a cancel puts that version back instead of leaving a dead preview behind.
+   */
+  function submitEdit(runMessages: Message[]) {
+    beginEdit(runMessages)
     submit({
       userID: session?.user?.id,
       teamID: userTeam?.id,
-      messages: toAISDKMessages(messages),
+      // Only the brief, the project on screen and this request: never the shared history of other directions.
+      messages: toAISDKMessages(toEditMessages(runMessages, fragment)),
       template: currentTemplate,
       model: currentModel,
       config: languageModel,
+      // Edits keep the discovery spec (business facts and the required working forms).
+      ...(workspaceRef.current.spec ? { spec: workspaceRef.current.spec } : {}),
+      ...(selectedCandidate ? { candidateID: selectedCandidate } : {}),
+      ...(fragment ? { existingPaths: fragmentSourceFiles(fragment).map((file) => file.file_path) } : {}),
       ...(shouldUseMorph && fragment ? { currentFragment: fragment } : {}),
     })
+  }
+
+  /** Remember the version on screen and mark its preview as being replaced. */
+  function beginEdit(runMessages: Message[]) {
+    builtEditRef.current = null
+    const candidate = selectedCandidate ? tournament.candidates[selectedCandidate] : undefined
+    editRollbackRef.current = {
+      candidateID: selectedCandidate,
+      fragment,
+      result,
+      sandboxStatus: candidate?.sandboxStatus === 'ready' ? 'ready' : undefined,
+      messageCount: runMessages.length,
+    }
+    if (selectedCandidate) {
+      previewJobs.current.get(selectedCandidate)?.abort()
+      previewJobs.current.delete(selectedCandidate)
+      tournament.noteSandbox(selectedCandidate, { sandboxStatus: 'starting', sandboxError: undefined, result: undefined })
+    }
+    chatBaseFragmentRef.current = fragment
+    chatRequestGen.current = sandboxGen.current
+    chatRequestSequence.current += 1
+  }
+
+  /** Put back the version that was on screen before an edit that did not complete. */
+  function rollbackEdit(message?: string) {
+    const rollback = editRollbackRef.current
+    editRollbackRef.current = null
+    if (message) setErrorMessage(message)
+    setIsPreviewLoading(false)
+    if (!rollback) return
+    // Drop the unfinished answer so the conversation still ends with the user's request (Retry resends it).
+    setMessages((previous) => previous.length > rollback.messageCount && previous[previous.length - 1].role === 'assistant'
+      ? previous.slice(0, rollback.messageCount)
+      : previous)
+    setFragment(rollback.fragment)
+    setResult(rollback.result)
+    if (rollback.result) setCurrentTab('fragment')
+    if (rollback.candidateID) {
+      // The candidate goes back to its last working preview; nothing new to promote into the chat.
+      skipCandidatePromoteRef.current = rollback.candidateID
+      tournament.noteSandbox(rollback.candidateID, { result: rollback.result, sandboxStatus: rollback.sandboxStatus, sandboxError: undefined })
+    }
   }
 
   function completeDiscovery(nextSpec: ProjectSpec, nextBrief: string) {
@@ -824,12 +928,20 @@ export default function Home() {
     posthog.capture('tournament_submit', { template: selectedTemplate, model: languageModel.model, discovery: 'skipped' })
   }
 
-  /** The tournament builds from the discovery brief; the visible chat keeps the user's own words. */
+  /**
+   * The tournament builds from the discovery brief; the visible chat keeps the user's own words.
+   * The brief never replaces those words for the models: a brief (LLM summary or heuristic preset)
+   * can drop details, so the request itself is always sent with it and wins where they differ.
+   */
   function withBrief(runMessages: Message[], runBrief: string): Message[] {
     const index = runMessages.findIndex((m) => m.role === 'user')
     if (index < 0) return runMessages
     const first = runMessages[index]
-    const content: Message['content'] = [{ type: 'text', text: runBrief }, ...first.content.filter((c) => c.type !== 'text')]
+    const own = first.content.flatMap((c) => (c.type === 'text' ? [c.text] : [])).join('\n').trim()
+    const text = own && !runBrief.includes(own)
+      ? `${runBrief}\n\nTHE USER'S OWN REQUEST (verbatim). Every detail in it is a requirement; where it differs from the brief above, the request wins:\n${own}`
+      : runBrief
+    const content: Message['content'] = [{ type: 'text', text }, ...first.content.filter((c) => c.type !== 'text')]
     return [...runMessages.slice(0, index), { ...first, content }, ...runMessages.slice(index + 1)]
   }
 
@@ -839,7 +951,7 @@ export default function Home() {
     const runSpec = opts.spec !== undefined ? opts.spec : workspaceRef.current.spec
     const runBrief = (opts.brief !== undefined ? opts.brief : workspaceRef.current.brief)?.trim() || null
     if (!preserveCompleted) setMeasuring({})
-    const runID = typeof crypto.randomUUID === 'function' ? crypto.randomUUID() : `r_${Date.now().toString(36)}_${Math.random().toString(36).slice(2)}`
+    const runID = newRunID()
     const seedCandidates: Partial<Record<VariantId, FragmentSchema>> = {}
     if (preserveCompleted) for (const c of Object.values(tournament.candidates)) {
       const saved = schema.safeParse(c.fragment)
@@ -1008,6 +1120,9 @@ export default function Home() {
       }
       const sandboxResult = await createSandbox({
         fragment: nextComplete,
+        // The patched source still points at the photos of the preview it was made from; their
+        // queries travel with the request so the new preview gets the same images (they 404'd before).
+        ...(result && 'url' in result ? { cachedResult: result } : {}),
         projectID: storeRef.current?.activeId,
         candidateID: selectedCandidate,
         userID: session.user?.id,
@@ -1025,9 +1140,28 @@ export default function Home() {
         sandboxStatus: 'ready',
         sandboxError: undefined,
       })
-      skipCandidatePromoteRef.current = true
-      setFragment(sandboxResult.fragment || nextComplete)
+      skipCandidatePromoteRef.current = selectedCandidate
+      const patched = sandboxResult.fragment || nextComplete
+      setFragment(patched)
       setResult(sandboxResult)
+      // Later prompts are built from the conversation: its latest answer must carry the patched
+      // source, or the next edit starts from the pre-Inspect project and silently drops this change.
+      setMessages((previous) => {
+        let index = previous.length - 1
+        while (index >= 0 && previous[index].role !== 'assistant') index--
+        if (index < 0) return previous
+        const updated = [...previous]
+        updated[index] = {
+          ...previous[index],
+          object: patched,
+          result: sandboxResult,
+          content: [
+            ...previous[index].content.filter((part) => part.type !== 'code'),
+            { type: 'code', text: fragmentCodeText(patched.code) },
+          ],
+        }
+        return updated
+      })
       setCurrentTab('fragment')
       setInspectSelection(null)
       const store = storeRef.current
@@ -1039,7 +1173,7 @@ export default function Home() {
               : `v_${Date.now().toString(36)}`,
           createdAt: Date.now(),
           label: instruction.trim().slice(0, 56),
-          fragment: sandboxResult.fragment || nextComplete,
+          fragment: patched,
           result: sandboxResult,
         }
         const next = pushVersion(store, store.activeId, version, {
@@ -1125,11 +1259,18 @@ export default function Home() {
         // A tournament in flight owns its sandboxes: release them all except the preview on screen.
         const runActive = tournament.phase === 'generating' || tournament.phase === 'judging'
         const released = Object.values(tournament.candidates).filter((c) => c.id !== selectedCandidate && c.result?.sbxId && (runActive || c.sandboxStatus === 'starting'))
+        // A canceled follow-up edit goes back to the version it was editing.
+        const canceledEdit = editRollbackRef.current
         stop()
         tournament.stop()
         cancelPreviews()
         for (const c of Object.values(tournament.candidates)) {
+          if (c.id === canceledEdit?.candidateID) continue
           if (c.sandboxStatus === 'starting' || released.includes(c)) tournament.noteSandbox(c.id, { sandboxStatus: 'error', sandboxError: 'Preview canceled. Retry to continue.' })
+        }
+        if (canceledEdit) {
+          editRollbackRef.current = canceledEdit
+          rollbackEdit()
         }
         const sbxIds = Array.from(new Set(released.map((c) => c.result!.sbxId)))
         if (sbxIds.length) {
@@ -1283,7 +1424,7 @@ export default function Home() {
                 candidates={tournament.candidates}
                 selectedId={selectedCandidate}
                 onSelect={setSelectedCandidate}
-                verdictReasoning={tournament.verdict?.reasoning}
+                verdictReasoning={[tournament.verdict?.reasoning, tournament.verdict?.diversityNote].filter(Boolean).join(' ')}
                 phase={tournament.phase}
               />
             ) : (

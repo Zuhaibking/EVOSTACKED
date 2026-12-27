@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { createRequire } from 'node:module'
 import { resolve } from 'node:path'
 import { build } from 'esbuild'
+import { BACKUP_MODEL, PRIMARY_MODEL } from './ai-provider'
 import { toAISDKMessages } from './messages'
 import { toPrompt } from './prompt'
 import { assertGeneratedFragment, fragmentSchema, fragmentSourceFiles, fragmentSourceText, generatedFragmentSchema, sameFragmentSource, type FragmentSchema } from './schema'
@@ -40,12 +41,19 @@ async function check() {
   assert.ok(String(partial.content).includes('FILE: pages/index.tsx'), 'Incomplete streamed supporting file does not erase entry context')
   const prompt = toPrompt(templates)
   assert.doesNotMatch(prompt, /exactly one entry file|Write only pages\/index|Inline all UI|Never import from a relative path/)
-  assert.match(prompt, /ALL supporting files/)
+  assert.match(prompt, /contains the full source of every supporting file/)
+  assert.doesNotMatch(prompt, /CSS modules/, 'The design systems are Tailwind only')
+  const editPrompt = toPrompt(templates, null, true)
+  assert.match(editPrompt, /Leave out every file you did not change/)
+  assert.doesNotMatch(editPrompt, /contains the full source of every supporting file/)
   assert.match(prompt, /first client render must match/)
 
   const fixture = {
     output: project,
-    seen: [] as { system: string }[],
+    /** Model ids whose provider call fails before any output (rejected key, quota…). */
+    down: [] as string[],
+    failure: 'You exceeded your current quota',
+    seen: [] as { system: string; model?: string }[],
     edits: { commentary: 'Improve heading', edits: [{ file_path: 'components/Hero.tsx', instruction: 'Use an h1', edit: "import { title } from '../data/site'; export default function Hero(){return <main><h1>{title}</h1></main>}" }] },
     applied: [] as { targetFile: string; initialCode: string; codeEdit: string }[],
   }
@@ -57,12 +65,14 @@ async function check() {
       plugins: [{ name: 'generated-project-fixture', setup(b) {
         const mocks: Record<string, string> = {
           '@clerk/nextjs/server': 'export async function auth(){return {userId:"fixture-user"}}',
-          '@/lib/models': 'export function getModelClient(){return "fixture"};export function hasOwnApiKey(c){return Boolean(c&&c.apiKey)};export function modelRejection(){return null};export function sanitizeModelParams(){return {}}',
+          '@/lib/models': 'export function getModelClient(m){return m.id};export function hasOwnApiKey(c){return Boolean(c&&c.apiKey)};export function modelRejection(){return null};export function sanitizeModelParams(){return {}}',
           '@/lib/ratelimit': 'export const OWN_KEY_LIMIT_MULTIPLIER=10;export function rateLimitKey(){return "fixture"};export default async function ratelimit(){return false}',
           '@/lib/morph': 'export async function applyPatch(args){globalThis.__evoProjectFixture.applied.push(args);return {code:args.codeEdit}}',
           '@/lib/api-errors': 'export function handleAPIError(error){return Response.json({error:error.message},{status:422})};export function createRateLimitResponse(){return new Response(null,{status:429})}',
           ai: `export async function generateObject(args){globalThis.__evoProjectFixture.seen.push(args);return {object:args.schema.parse(globalThis.__evoProjectFixture.edits)}}
-            export async function streamObject(args){const object=args.schema.parse(globalThis.__evoProjectFixture.output);globalThis.__evoProjectFixture.seen.push(args);return {object:Promise.resolve(object),toTextStreamResponse(){return new Response(JSON.stringify(object),{headers:{'Content-Type':'text/plain'}})}}}`,
+            export function streamObject(args){const f=globalThis.__evoProjectFixture;f.seen.push(args)
+              if(f.down.includes(args.model)){const failed=Promise.reject(new Error(f.failure));failed.catch(()=>{});return {object:failed,textStream:(async function*(){})()}}
+              const object=args.schema.parse(f.output);return {object:Promise.resolve(object),textStream:(async function*(){const text=JSON.stringify(object);yield text.slice(0,20);yield text.slice(20)})()}}`,
         }
         b.onResolve({ filter: /^(@clerk\/nextjs\/server|@\/lib\/(models|ratelimit|morph|api-errors)|ai)$/ }, args => ({ path: args.path, namespace: 'fixture' }))
         b.onLoad({ filter: /.*/, namespace: 'fixture' }, args => ({ contents: mocks[args.path], loader: 'js' }))
@@ -98,7 +108,36 @@ async function check() {
     fixture.output = python
     assert.deepEqual(await (await chat.POST(request(base))).json(), python)
     assert.match(fragmentSourceText(project), /FILE: data\/site.ts/)
-    console.log('generated-project-check ok: legacy compatibility, real web bundles, complete edit context, supporting-file Morph edits, source equality, Python and final stream validation')
+
+    // One exhausted model must not block every edit: the same provider's backup answers.
+    {
+      fixture.output = project
+      fixture.down = [PRIMARY_MODEL.id]
+      const serverKey = { ...base, model: PRIMARY_MODEL, config: { model: PRIMARY_MODEL.id } }
+      fixture.seen.length = 0
+      assert.deepEqual(await (await chat.POST(request(serverKey))).json(), project, 'The backup model answers when the primary is out of quota')
+      assert.deepEqual(fixture.seen.map(call => call.model), [PRIMARY_MODEL.id, BACKUP_MODEL.id])
+      fixture.seen.length = 0
+      const ownKey = await chat.POST(request({ ...serverKey, config: { model: PRIMARY_MODEL.id, apiKey: 'user-key' } }))
+      assert.ok(!ownKey.ok, "A caller's own key is never swapped for another model")
+      assert.deepEqual(fixture.seen.map(call => call.model), [PRIMARY_MODEL.id])
+      fixture.failure = 'API key not valid. Please pass a valid API key.'
+      fixture.seen.length = 0
+      const rejectedKey = await chat.POST(request(serverKey))
+      assert.equal(rejectedKey.status, 422, 'A rejected key is a real error response, not an empty stream')
+      assert.match((await rejectedKey.json()).error, /API key not valid/)
+      assert.deepEqual(fixture.seen.map(call => call.model), [PRIMARY_MODEL.id], 'A rejected key is not retried on another model')
+      fixture.down = []
+      // Edits keep the discovery spec (business facts + required working forms).
+      const spec = { name: 'Ember & Oak', tagline: 'Coffee', summary: 'A roastery.', projectType: 'restaurant', industry: 'Coffee', audience: { customers: [], operators: [] }, features: [], entities: [], workflows: [], integrations: [], pages: [], brand: { tone: '', style: '', colors: [] }, constraints: [] }
+      fixture.seen.length = 0
+      await (await chat.POST(request({ ...serverKey, spec }))).text()
+      assert.match(fixture.seen[0].system, /PROJECT SPECIFICATION[\s\S]*Ember & Oak/)
+      fixture.seen.length = 0
+      await (await chat.POST(request({ ...serverKey, spec: { name: 1 } }))).text()
+      assert.doesNotMatch(fixture.seen[0].system, /PROJECT SPECIFICATION/, 'A malformed spec degrades to a spec-less edit')
+    }
+    console.log('generated-project-check ok: legacy compatibility, real web bundles, complete edit context, supporting-file Morph edits, source equality, Python, final stream validation, provider fallback and spec-aware edits')
   } finally { delete globals.__evoProjectFixture }
 }
 

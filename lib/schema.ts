@@ -2,7 +2,7 @@ import { z } from 'zod'
 import { validateProjectFiles } from './project-paths'
 
 export const fragmentFileSchema = z.object({
-  file_path: z.string().min(1).describe('Project-relative supporting source path, e.g. components/Hero.tsx, data/site.ts, or styles/Home.module.css. Never repeat the entry path or overwrite template configuration.'),
+  file_path: z.string().min(1).describe('Project-relative supporting source path, e.g. components/Hero.tsx, data/site.ts, or lib/use-cart.ts. Never repeat the entry path or overwrite template configuration.'),
   file_content: z.string().min(1).describe('Complete, working source of this supporting file. Include real implementation or data, never an empty module, placeholder component, or omitted-code marker.'),
 })
 export type FragmentFile = z.infer<typeof fragmentFileSchema>
@@ -51,9 +51,9 @@ export const fragmentSchema = z.object({
   code: z
     .string()
     .describe(
-      'Complete entry source. For web projects keep this page focused on composing real components imported from files. Include every imported local module in files unless it already exists in the template. Put reusable UI in components/, content and mock datasets in data/ or lib/, and custom styles in CSS modules when needed. Relative imports are allowed when their targets are included. If using framer-motion/motion, never combine spring or inertia with 3+ keyframe arrays; use a single target or type: "tween". For real photographs use evo-image://<specific query>, never invented remote URLs or placeholder services. Next.js: prefer CSS modules; for inline style tags use dangerouslySetInnerHTML. The server and FIRST client render must be identical. Initialize theme/UI state with deterministic literals; use browser APIs, dates, and randomness only in useEffect or event handlers. Gate useTheme/resolvedTheme-dependent icons on a mounted flag. Never suppressHydrationWarning or disable SSR to hide a mismatch.',
+      'Complete entry source. For web projects keep this page focused on composing real components imported from files. Include every imported local module in files unless it already exists in the template. Put UI in components/, content in data/ and hooks or helpers in lib/. Relative imports are allowed when their targets are included. If using framer-motion/motion, never combine spring or inertia with 3+ keyframe arrays; use a single target or type: "tween". For real photographs use evo-image://<specific query>, never invented remote URLs or placeholder services. Next.js: style with Tailwind classes; for inline style tags use dangerouslySetInnerHTML. The server and FIRST client render must be identical. Initialize theme/UI state with deterministic literals; use browser APIs, dates, and randomness only in useEffect or event handlers. Gate useTheme/resolvedTheme-dependent icons on a mounted flag. Never suppressHydrationWarning or disable SSR to hide a mismatch.',
     ),
-  files: z.array(fragmentFileSchema).optional().describe('Supporting source files only. New web projects must include at least two meaningful supporting files: a real reusable component and content/data, a helper, or a stylesheet. Entry source stays in code. Preserve all unchanged files during edits. Python scripts may use an empty array.'),
+  files: z.array(fragmentFileSchema).optional().describe('Supporting source files only: one component per section, shared components, typed content data, and hooks or helpers where needed. Entry source stays in code. When editing, only the files that changed or were added. Python scripts may use an empty array.'),
 })
 
 export type FragmentSchema = z.infer<typeof fragmentSchema>
@@ -61,7 +61,7 @@ export type FragmentSchema = z.infer<typeof fragmentSchema>
 // A plain object schema converts reliably to provider JSON schemas. Conditional
 // web-project checks run after generation; legacy saved projects use fragmentSchema.
 export const generatedFragmentSchema = fragmentSchema.extend({
-  files: z.array(fragmentFileSchema).describe('Required generated project source bundle. Web: at least two useful supporting files, including a real component plus data/helper/styles; every custom local import must resolve. Python may return []. Never duplicate the entry path.'),
+  files: z.array(fragmentFileSchema).describe('Project source bundle. New web project: every component, data and helper file the entry needs; every custom local import must resolve. Edit: only changed or added files. Python may return []. Never duplicate the entry path.'),
 })
 
 export function assertGeneratedFragment(value: unknown): FragmentSchema {
@@ -79,6 +79,24 @@ export function assertGeneratedFragment(value: unknown): FragmentSchema {
       throw new Error(`Generated supporting file ${file.file_path} must contain complete implementation.`)
     }
   }
+  return fragment
+}
+
+/**
+ * An edit may send a file it did not touch back blank. That is only acceptable for a file the
+ * project already has: the client puts its previous source back (lib/carried-files.ts), and the
+ * sandbox route validates the merged project again before it is built.
+ */
+export function assertEditedFragment(value: unknown, existingPaths: string[]): FragmentSchema {
+  const fragment = generatedFragmentSchema.parse(value)
+  const existing = new Set(existingPaths.map((path) => path.replace(/\\/g, '/').replace(/^\.\//, '')))
+  const written = fragmentSourceFiles(fragment).filter((file) => {
+    if (file.file_content.trim()) return true
+    if (existing.has(file.file_path.replace(/\\/g, '/').replace(/^\.\//, ''))) return false
+    throw new Error(`The edit left the new file ${file.file_path} empty.`)
+  })
+  if (!written.length) throw new Error('The edit did not change any file.')
+  validateProjectFiles(written)
   return fragment
 }
 

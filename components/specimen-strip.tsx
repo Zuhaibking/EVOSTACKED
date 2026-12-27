@@ -1,6 +1,7 @@
 'use client'
 
 import { fragmentCodeText } from '@/lib/schema'
+import { describeUsage } from '@/lib/model-usage'
 import { Candidate } from '@/lib/tournament-client'
 import { candidateHealthLabel } from '@/lib/candidate-health'
 import { VariantId } from '@/lib/tournament'
@@ -254,7 +255,7 @@ function CandidateTab({
             <span className="truncate">{c.label}</span>
             <span className="font-mono text-[9px] text-muted-foreground/40">{String(idx + 1).padStart(2, '0')}</span>
             {c.model?.name && (
-              <span title={`Model: ${c.model.name}`} className="min-w-0 max-w-[110px] truncate rounded-full border border-border px-1.5 py-[3px] font-mono text-[9px] leading-none text-muted-foreground">
+              <span title={`Model: ${c.model.name}${c.model.usage ? `\n${describeUsage(c.model.usage)} (estimate at list price)` : ''}`} className="min-w-0 max-w-[110px] truncate rounded-full border border-border px-1.5 py-[3px] font-mono text-[9px] leading-none text-muted-foreground">
                 {c.model.name}
               </span>
             )}

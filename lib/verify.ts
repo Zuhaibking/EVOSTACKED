@@ -4,6 +4,7 @@ import type { CandidateHealth, HealthState } from './candidate-health'
 import type { WrittenFile } from './fragment-files'
 import { packagesToInstall, npmPackageName, typePackagesForDiagnostics } from './fragment-deps'
 import { sanitizeHydrationFile } from './hydrate-safe'
+import { repairMissingIcons } from './icon-repair'
 import { repairSyntax } from './syntax-safe'
 import { normalizeProjectPath, validateProjectFiles } from './project-paths'
 
@@ -144,6 +145,13 @@ export function classifyOutput(
   return { ...base, category: phase === 'runtime' ? 'RUNTIME_ERROR' : 'NEXT_BUILD_ERROR' }
 }
 
+/** The one line of compiler / bundler output that says what is wrong (shown to the user on failure). */
+export function errorDetail(raw: string): string {
+  const lines = (raw || '').replace(/<[^>]+>/g, '\n').split('\n').map((line) => line.replace(/\s+/g, ' ').trim()).filter(Boolean)
+  const hit = lines.find((line) => /error TS\d+|Module not found|Can't resolve|Cannot find module|is not exported|doesn't exist in target module|Parsing ecmascript|Unexpected token|Unexpected eof|Hydration failed|is not defined|\bError:/i.test(line))
+  return (hit || '').slice(0, 300)
+}
+
 function installDetail(text: string): string {
   if (/ERESOLVE/i.test(text)) return 'peer dependency conflict'
   if (/404 Not Found|ETARGET/i.test(text)) return 'package unavailable'
@@ -264,6 +272,9 @@ export function deterministicRepair(
   files: WrittenFile[],
   error: NormalizedError,
 ): WrittenFile[] | null {
+  // Project-level: icons the installed lucide-react does not export (every brand icon in 1.x).
+  const icons = repairMissingIcons(files, error.rawOutput)
+  if (icons) return icons.files
   const i = fileIndex(files, error)
   if (i < 0) return null
   const code = files[i].file_content
@@ -395,6 +406,8 @@ export async function healCandidate(opts: {
     note(`[EvoStack][REPAIR] Attempt ${attempts}/${MAX_REPAIR_ATTEMPTS}`)
     note(`[EvoStack][ERROR] ${err.category}`)
     if (err.file) note(`[EvoStack][FILE] ${err.file}`)
+    const detail = errorDetail(lastProbe.output)
+    if (detail) note(`[EvoStack][DETAIL] ${detail}`)
     note('[EvoStack][STATE] REPAIRING')
     history.push(`${err.category}: ${err.message}`)
 

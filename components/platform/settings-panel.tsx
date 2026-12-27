@@ -1,5 +1,6 @@
 'use client'
 
+import { apiFetch, currencyOf, currencySymbol, ErrorState } from './modules/shared'
 import { Input } from '@/components/ui/input'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Skeleton } from '@/components/ui/skeleton'
@@ -11,7 +12,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react'
 
 type Notify = (t: { title: string; description?: string; tone?: 'success' | 'error' | 'info' }) => void
 
-function FieldControl({ s, value, onChange }: { s: Setting; value: string; onChange: (v: string) => void }) {
+function FieldControl({ s, value, symbol, onChange }: { s: Setting; value: string; symbol: string; onChange: (v: string) => void }) {
   const id = `setting-${s.key}`
   if (s.type === 'boolean') {
     return <Switch id={id} checked={value === 'true'} onCheckedChange={(v) => onChange(v ? 'true' : 'false')} aria-label={s.label} />
@@ -35,8 +36,8 @@ function FieldControl({ s, value, onChange }: { s: Setting; value: string; onCha
   if (s.type === 'money') {
     return (
       <div className="relative w-full sm:w-64">
-        <span className="pointer-events-none absolute inset-y-0 left-3 flex items-center text-sm text-muted-foreground">$</span>
-        <Input id={id} inputMode="decimal" value={value} onChange={(e) => onChange(e.target.value)} className="h-9 pl-7 tabular" />
+        <span className="pointer-events-none absolute inset-y-0 left-3 flex items-center text-sm text-muted-foreground">{symbol}</span>
+        <Input id={id} inputMode="decimal" value={value} onChange={(e) => onChange(e.target.value)} className="h-9 pl-9 tabular" />
       </div>
     )
   }
@@ -51,25 +52,22 @@ function FieldControl({ s, value, onChange }: { s: Setting; value: string; onCha
   )
 }
 
-export function SettingsPanel({ projectId, blueprint, notify }: { projectId: string; blueprint: Blueprint; notify: Notify }) {
+export function SettingsPanel({ projectId, blueprint, notify, onSaved }: { projectId: string; blueprint: Blueprint; notify: Notify; onSaved: (settings: Setting[]) => void }) {
   const [saved, setSaved] = useState<Setting[] | null>(null)
   const [draft, setDraft] = useState<Record<string, string>>({})
   const [saving, setSaving] = useState(false)
+  const [loadError, setLoadError] = useState<string | null>(null)
+  const [attempt, setAttempt] = useState(0)
 
   useEffect(() => {
     let alive = true
-    fetch(`/api/p/${encodeURIComponent(projectId)}/settings`, { cache: 'no-store' })
-      .then((r) => (r.ok ? r.json() : Promise.reject(new Error(String(r.status)))))
-      .then((b: { settings?: Setting[] }) => {
-        if (alive) setSaved(Array.isArray(b.settings) ? b.settings : blueprint.settings)
-      })
-      .catch(() => {
-        if (alive) setSaved(blueprint.settings)
-      })
+    apiFetch<{ settings: Setting[] }>(`/api/p/${encodeURIComponent(projectId)}/settings`)
+      .then((b) => alive && setSaved(b.settings))
+      .catch((e) => alive && setLoadError(e instanceof Error ? e.message : 'Settings could not be loaded.'))
     return () => {
       alive = false
     }
-  }, [projectId, blueprint.settings])
+  }, [projectId, attempt])
 
   const dirtyKeys = useMemo(() => (saved ?? []).filter((s) => draft[s.key] !== undefined && draft[s.key] !== s.value).map((s) => s.key), [saved, draft])
   const dirty = dirtyKeys.length > 0
@@ -105,7 +103,9 @@ export function SettingsPanel({ projectId, blueprint, notify }: { projectId: str
         throw new Error(body.message || body.error || `Request failed (${res.status})`)
       }
       const body = (await res.json().catch(() => ({}))) as { settings?: Setting[] }
-      setSaved(Array.isArray(body.settings) ? body.settings : next)
+      const stored = Array.isArray(body.settings) ? body.settings : next
+      setSaved(stored)
+      onSaved(stored)
       setDraft({})
       notify({ tone: 'success', title: 'Settings saved', description: `${dirtyKeys.length} change${dirtyKeys.length === 1 ? '' : 's'} applied to your backend.` })
     } catch (e) {
@@ -113,7 +113,7 @@ export function SettingsPanel({ projectId, blueprint, notify }: { projectId: str
     } finally {
       setSaving(false)
     }
-  }, [saved, dirty, saving, draft, projectId, notify, dirtyKeys.length])
+  }, [saved, dirty, saving, draft, projectId, notify, onSaved, dirtyKeys.length])
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -125,6 +125,14 @@ export function SettingsPanel({ projectId, blueprint, notify }: { projectId: str
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
   }, [save])
+
+  if (loadError && !saved) {
+    return (
+      <div className="mx-auto w-full max-w-4xl rounded-xl border border-border bg-card">
+        <ErrorState error={new Error(loadError)} label="settings" onRetry={() => { setLoadError(null); setAttempt((n) => n + 1) }} />
+      </div>
+    )
+  }
 
   if (!saved) {
     return (
@@ -182,7 +190,7 @@ export function SettingsPanel({ projectId, blueprint, notify }: { projectId: str
                     {s.description && <span className="mt-0.5 block text-xs leading-relaxed text-muted-foreground">{s.description}</span>}
                   </label>
                   <div className="shrink-0">
-                    <FieldControl s={s} value={value} onChange={(v) => setDraft((d) => ({ ...d, [s.key]: v }))} />
+                    <FieldControl s={s} value={value} symbol={currencySymbol(currencyOf(blueprint))} onChange={(v) => setDraft((d) => ({ ...d, [s.key]: v }))} />
                   </div>
                 </div>
               )

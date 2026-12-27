@@ -20,26 +20,29 @@ async function check() {
     userId: 'owner-fixture' as string | null,
     rateCalls: 0,
     judges: 0,
+    /** Overrides what a direction delivers; gets the system prompt, so it can react to a rejection. */
+    design: null as null | ((id: Variant, system: string) => FragmentSchema),
     stream(args: { system: string; abortSignal: AbortSignal }) {
-      const id: Variant = args.system.includes('editorial density') ? 'rich' : args.system.includes('vivid personality') ? 'playful' : 'minimal'
+      const id: Variant = args.system.includes('STUDIO B') ? 'rich' : args.system.includes('STUDIO C') ? 'playful' : 'minimal'
       let release!: () => void
       const ready = new Promise<void>(resolve => { release = resolve })
       const entry = { id, signal: args.abortSignal, release }
       streams.push(entry)
       args.abortSignal.addEventListener('abort', release, { once: true })
+      const made = fixture.design?.(id, args.system) ?? fragment(id)
       return {
         partialObjectStream: (async function* () {
           await ready
           if (args.abortSignal.aborted) throw new Error('Generation stopped')
           yield { title: id, code: '' }
-          yield fragment(id)
+          yield made
         })(),
-        object: ready.then(() => fragment(id)),
+        object: ready.then(() => made),
       }
     },
     async judge() {
       fixture.judges++
-      return { object: { winnerId: 'minimal', reasoning: 'Fixture judgment', scores: ['minimal', 'rich', 'playful'].map(id => ({ id, clarity: .9, fit: .9, polish: .9, composite: .9, comment: 'Fixture' })) } }
+      return { object: { winnerId: 'minimal', reasoning: 'Fixture judgment', scores: ['minimal', 'rich', 'playful'].map(id => ({ id, clarity: .9, completeness: .9, adherence: id === 'minimal' ? .9 : .7, identity: .9, layout: .9, typography: .9, color: .9, composition: .9, components: .9, hierarchy: .9, quality: .9, comment: 'Fixture' })) } }
     },
   }
   type Job = { done: boolean; completedAt?: number; abort: AbortController; subscribers: Set<unknown>; latest: Map<string, unknown> }
@@ -145,6 +148,38 @@ async function check() {
     assert.equal(timedOutEvents.at(-1).type, 'tournament_done')
     assert.ok(streams.slice(8).every(s => s.signal.aborted), 'The bounded server deadline aborts hung model requests')
 
+    // Two studios deliver the same page: the later one is sent back once, and pays if it insists.
+    const page = (font: string, color: string, hero: string, sections: string) => ({ ...fragment('minimal'), files: [{ file_path: 'components/Mark.tsx', file_content: `import { title } from '../data/site'; export default function Mark(){return <b>{title}</b>}` }, { file_path: 'data/site.ts', file_content: `export const title = 'Fixture'` }], code: `import Mark from '../components/Mark'; export default function Page(){return <main className="font-['${font}'] ${color}"><section className="${hero}"><h1>${font}</h1></section>${sections}<Mark/></main>}` })
+    const calm = page('Inter Tight', 'bg-white text-[#111111]', 'mx-auto max-w-3xl py-32 text-left', '<section id="menu" className="grid grid-cols-3 gap-8 border-t"><h2>Menu</h2></section><section id="contact" className="border-t py-24"><h2>Contact</h2></section>')
+    const loud = page('Archivo Black', 'bg-[#ff3b1f] text-black', 'relative flex min-h-screen items-end rotate-2 rounded-full border-4', '<section id="playground" className="flex snap-x overflow-x-auto shadow-[8px_8px_0_#000]"><h2>Mix it</h2></section><section id="reviews" className="bg-[#5b2eff] -rotate-1"><h2>Shout</h2></section>')
+    const print = page('Playfair Display', 'bg-[#f3ead8] text-[#5a1220]', 'grid grid-cols-12 gap-6', '<section id="story" className="columns-2 border-y-2"><h2>An essay</h2></section><section id="gallery" className="grid grid-cols-12 bg-[#1d2b4f]"><h2>Plates</h2></section>')
+    const runDesigns = async (runID: string, stubborn: boolean, breaks = false) => {
+      const before = streams.length
+      fixture.design = (id, system) => id === 'playful' ? loud : id === 'minimal' ? calm : !stubborn && /another studio delivered|was rejected/.test(system) ? (breaks ? { ...print, code: '' } : print) : calm
+      const response = (await post({ runID })).text()
+      streams.slice(before).filter(s => s.id !== 'rich').forEach(s => s.release())
+      await new Promise(resolve => originalTimer(resolve, 20))
+      for (let i = 0; i < 5; i++) { for (const s of streams) s.release(); await new Promise(resolve => originalTimer(resolve, 10)) }
+      return { calls: streams.length - before, result: events(await response) }
+    }
+    const fixed = await runDesigns('twin-fixed', false)
+    assert.equal(fixed.calls, 4, 'Only the duplicate is designed again, once')
+    assert.match(fixed.result.find(e => e.type === 'candidate_done' && e.id === 'rich').fragment.code, /Playfair/)
+    const fixedVerdict = fixed.result.find(e => e.type === 'verdict').verdict
+    assert.ok(fixedVerdict.diversity.length === 3 && fixedVerdict.diversity.every((pair: { tooSimilar: boolean }) => !pair.tooSimilar))
+    const kept = await runDesigns('twin-kept', true)
+    assert.equal(kept.calls, 4, 'A second duplicate is kept rather than looping')
+    const verdict = kept.result.find(e => e.type === 'verdict').verdict
+    const scoreOf = (id: Variant) => verdict.scores.find((s: { id: Variant }) => s.id === id)
+    assert.ok(scoreOf('rich').duplicationPenalty > 0 && scoreOf('rich').polish < scoreOf('minimal').polish, 'The copy that strayed from its direction pays')
+    assert.equal(scoreOf('playful').duplicationPenalty, undefined)
+    assert.match(verdict.diversityNote, /too alike/)
+    const broken = await runDesigns('twin-broken', false, true)
+    assert.match(broken.result.find(e => e.type === 'candidate_done' && e.id === 'rich').fragment.code, /Inter Tight/, 'A failed redesign keeps the first valid design')
+    assert.equal(broken.result.filter(e => e.type === 'candidate_error').length, 0)
+    fixture.design = null
+    const callsSoFar = streams.length
+
     const registry = globals.__evoTournamentJobs!
     const completedJob = registry.get(JSON.stringify(['owner-fixture', body.projectID, body.runID]))!
     completedJob.completedAt = Date.now() - 3_600_001
@@ -153,8 +188,8 @@ async function check() {
     registry.clear()
     for (let i = 0; i < 32; i++) registry.set(`busy-${i}`, { ...sample, done: false, completedAt: undefined, abort: new AbortController(), subscribers: new Set() })
     assert.equal((await post({ runID: 'over-capacity' })).status, 429)
-    assert.equal(streams.length, 11, 'Capacity rejection must not start model calls')
-    console.log('tournament-job-check ok: verified owner, refresh replay, no duplicate calls, explicit stop, completed seeds, timeout, TTL and capacity')
+    assert.equal(streams.length, callsSoFar, 'Capacity rejection must not start model calls')
+    console.log('tournament-job-check ok: verified owner, refresh replay, no duplicate calls, explicit stop, completed seeds, duplicate designs, timeout, TTL and capacity')
   } finally {
     globalThis.setTimeout = originalTimer
     for (const job of globals.__evoTournamentJobs?.values() || []) job.abort.abort()

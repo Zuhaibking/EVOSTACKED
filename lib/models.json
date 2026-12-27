@@ -1,24 +1,10 @@
 {
   "models": [
     {
-      "id": "gpt-5",
+      "id": "gpt-6.1-terra",
       "provider": "EvoStack",
       "providerId": "openai",
       "name": "Asta 2.0",
-      "multiModal": true
-    },
-    {
-      "id": "o3",
-      "provider": "EvoStack",
-      "providerId": "openai",
-      "name": "Asta 1.8 Reasoner",
-      "multiModal": true
-    },
-    {
-      "id": "gpt-5-mini",
-      "provider": "EvoStack",
-      "providerId": "openai",
-      "name": "Asta 1.5",
       "multiModal": true
     },
     {
@@ -29,39 +15,18 @@
       "multiModal": true
     },
     {
+      "id": "gpt-4.1-mini",
+      "provider": "EvoStack",
+      "providerId": "openai",
+      "name": "Asta 1.1",
+      "multiModal": true
+    },
+    {
       "id": "gpt-4o-mini",
       "provider": "EvoStack",
       "providerId": "openai",
       "name": "Asta 1.0",
       "multiModal": true
-    },
-    {
-      "id": "gpt-5-nano",
-      "provider": "EvoStack",
-      "providerId": "openai",
-      "name": "Asta 1.0 Nano",
-      "multiModal": true
-    },
-    {
-      "id": "gemini-3-flash-preview",
-      "provider": "Google",
-      "providerId": "google",
-      "name": "Gemini 3 Flash",
-      "multiModal": true
-    },
-    {
-      "id": "gemini-3.1-flash-lite",
-      "provider": "Google",
-      "providerId": "google",
-      "name": "Gemini 3.1 Flash-Lite",
-      "multiModal": true
-    },
-    {
-      "id": "minimaxai/minimax-m3.1-flash",
-      "provider": "NVIDIA",
-      "providerId": "nvidia",
-      "name": "MiniMax M3.1 Flash",
-      "multiModal": false
     }
   ]
 }

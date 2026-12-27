@@ -1,3 +1,4 @@
+import { isAuthError } from '@/lib/ai-provider'
 import { handleAPIError, createRateLimitResponse } from '@/lib/api-errors'
 import { Duration } from '@/lib/duration'
 import {
@@ -5,6 +6,7 @@ import {
   isValidPatchedFragment,
   locateProjectSourceSnippet,
 } from '@/lib/inspect'
+import { modelAttempts, providerErrorText } from '@/lib/model-fallback'
 import { getModelClient, hasOwnApiKey, LLMModel, LLMModelConfig, modelRejection, sanitizeModelParams } from '@/lib/models'
 import { applyPatch } from '@/lib/morph'
 import ratelimit, { OWN_KEY_LIMIT_MULTIPLIER, rateLimitKey } from '@/lib/ratelimit'
@@ -16,6 +18,7 @@ import {
   fragmentSourceFiles,
   fragmentSourceText,
   morphEditSchema,
+  type MorphEditSchema,
 } from '@/lib/schema'
 import { generateObject, LanguageModel, ModelMessage } from 'ai'
 
@@ -106,7 +109,6 @@ export async function POST(req: Request) {
   }
 
   const modelParams = sanitizeModelParams(config)
-  const modelClient = getModelClient(model, config)
   const useMorph = Boolean(process.env.MORPH_API_KEY)
 
   const target = selection
@@ -152,16 +154,32 @@ ${fragmentSourceText(fragment)}
 
   try {
     const messages: ModelMessage[] = [{ role: 'user', content: prompt }]
-    const result = await generateObject({
-      model: modelClient as LanguageModel,
-      system,
-      messages,
-      schema: morphEditSchema,
-      maxRetries: 0,
-      ...modelParams,
-    })
+    // The requested model first, then the same provider's backup. A rejected key stops here.
+    let edit: MorphEditSchema | undefined
+    let lastError: unknown
+    for (const attempt of modelAttempts(model, config)) {
+      try {
+        const result = await generateObject({
+          model: getModelClient(attempt.model, attempt.config) as LanguageModel,
+          system,
+          messages,
+          schema: morphEditSchema,
+          maxRetries: 0,
+          ...modelParams,
+          abortSignal: req.signal,
+        })
+        edit = result.object
+        if (attempt.fallback) console.warn(`[inspect] ${model?.providerId}/${model?.id} unavailable — answered by ${attempt.model.providerId}/${attempt.model.id}`)
+        break
+      } catch (error) {
+        lastError = error
+        if (req.signal.aborted) break
+        console.warn(`[inspect] ${attempt.model.providerId}/${attempt.model.id} failed: ${providerErrorText(error)}`)
+        if (isAuthError(error)) break
+      }
+    }
+    if (!edit) throw lastError ?? new Error('No model is available for this request.')
 
-    const edit = result.object
     let editPath: string
     try { editPath = normalizeProjectPath(edit.file_path) }
     catch { return new Response('Patch must target a valid existing source file.', { status: 422 }) }

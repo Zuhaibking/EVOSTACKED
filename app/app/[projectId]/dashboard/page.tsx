@@ -9,7 +9,7 @@ import { use, useCallback, useEffect, useState } from 'react'
 
 type LoadState =
   | { kind: 'loading' }
-  | { kind: 'ready'; meta: PlatformMeta; counts: Record<string, number> }
+  | { kind: 'ready'; meta: PlatformMeta; counts: Record<string, number>; samples: number }
   | { kind: 'not_provisioned' }
   | { kind: 'unauthorized' }
   | { kind: 'forbidden' }
@@ -30,9 +30,9 @@ export default function DashboardPage({ params }: { params: Promise<{ projectId:
         const body = (await res.json().catch(() => ({}))) as { error?: string; message?: string }
         return setState({ kind: 'error', message: body.message || body.error || `Request failed (${res.status})` })
       }
-      const body = (await res.json()) as { meta?: PlatformMeta; counts?: Record<string, number> }
+      const body = (await res.json()) as { meta?: PlatformMeta; counts?: Record<string, number>; samples?: number }
       if (!body.meta?.blueprint) return setState({ kind: 'not_provisioned' })
-      setState({ kind: 'ready', meta: body.meta, counts: body.counts ?? {} })
+      setState({ kind: 'ready', meta: body.meta, counts: body.counts ?? {}, samples: body.samples ?? 0 })
     } catch (e) {
       setState({ kind: 'error', message: e instanceof Error ? e.message : 'Network error' })
     }
@@ -47,7 +47,7 @@ export default function DashboardPage({ params }: { params: Promise<{ projectId:
     else document.title = 'Control Center · EvoStack'
   }, [state])
 
-  if (state.kind === 'ready') return <ControlCenter meta={state.meta} counts={state.counts} />
+  if (state.kind === 'ready') return <ControlCenter meta={state.meta} counts={state.counts} samples={state.samples} />
   if (state.kind === 'loading') return <ShellSkeleton />
 
   const builder = `/app/${encodeURIComponent(projectId)}`

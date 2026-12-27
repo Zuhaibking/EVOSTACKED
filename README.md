@@ -1,85 +1,96 @@
-...
+# EvoStack
 
-. # EvoStack . MEOWWW
+**Describe an idea. Three models compete on measured evidence. The build you pick ships with its own backend, database, and control center.**
 
+You start with a sentence. EvoStack asks a few adaptive questions, turns the answers into a spec, and generates three live website directions in parallel. Each one runs in its own sandbox and is ranked on real measurements. You choose the winner. Launch gives that project an isolated database, a REST API, and an admin control center shaped to the business.
 
-
-**AI that builds, deploys, and battle-tests 100 versions of your app — then hands you the winner.**
-
-You describe the idea. EvoStack generates dozens of implementations with different tech stacks, deploys each to a real cloud sandbox, hits them with synthetic traffic, measures cost / latency / reliability, evolves the survivors, and ships you the champion as deploy-ready code.
+The path is **Discover → Compete → Measure → Launch**.
 
 ---
 
-## The Pitch (30 seconds)
+## What you can do
 
-```
-You:       "Creator platform with AI chatbots, GCP, under ₹10k/month"
-EvoStack:  spawns 100 candidate stacks
-           → deploys each to E2B sandbox
-           → runs load test (500 rps, 60s)
-           → scores: latency, cost-projection, error rate, bundle size
-           → kills bottom 50%, mutates the top 50%
-           → repeats for N generations
-You get:   1 winner repo + scorecard + one-click deploy to GCP
-```
+### 1. Discover
 
-Think AI code tournament. Best code survives. You ship the champion.
+Start with a rough idea. EvoStack does not hand you a fixed questionnaire. Each round asks the two to four questions that would most change this build, and it never re-asks something you already answered or skipped.
 
----
+Skipping a question means “decide for me.” Saying to just build ends discovery early. Otherwise discovery finishes when the spec is confirmed enough to build, or after a few answered rounds.
 
-## Why
+The live spec on the side holds the name, audience, features, data entities, workflows, integrations, public pages, brand, and constraints. That spec drives the websites, the database, and the control center.
 
-| Problem | EvoStack |
-|--------|----------|
-| Picking a stack is guesswork | Empirically tests the tradeoffs |
-| Manual MVP takes 2–3 months | Runs an evolutionary search in ~1 hour |
-| Scaling surprises hit in prod | Load tests every candidate before you commit |
-| Cost overruns discovered late | Projects monthly cost per candidate up front |
+Project types it recognizes: ecommerce, SaaS, restaurant, agency, booking, portfolio, events, education, nonprofit, marketplace, community, or custom.
 
----
+### 2. Compete
 
-## How It's Built
+Three design directions are generated at once, each with its own model and its own sandbox:
 
-EvoStack is forked from [E2B Fragments](https://github.com/e2b-dev/fragments) — the Next.js + Vercel AI SDK + E2B sandbox scaffold that already knows how to turn a prompt into a running app inside a secure sandbox.
+| Direction | Bias |
+|---|---|
+| Minimalist | Restraint, whitespace, one accent |
+| Editorial | Typography, density, magazine rhythm |
+| Vivid | Bold color, unexpected layout, motion |
 
-We extend it with:
+OpenAI runs the first direction and is the fallback when another provider has no key. With `GOOGLE_GENERATIVE_AI_API_KEY` and `NVIDIA_API_KEY` set, Editorial and Vivid run on Gemini and NVIDIA NIM. A failed provider falls through to the next model in that slot instead of killing the candidate.
 
-- **Population manager** — spawns N candidates in parallel, each with different template / model / config
-- **Synthetic traffic harness** — hammers each sandbox with a configurable workload
-- **Scorer** — collects latency percentiles, error rate, memory, cost estimate, bundle size
-- **Evolution loop** — selection, mutation (prompt rewrites), crossover (merge winning patterns)
-- **Tournament dashboard** — live bracket of candidates competing in real time
-- **Export** — dumps winner as a git repo + Terraform / Cloud Run deploy files
+Sandboxes can be Next.js, Vue, Streamlit, Gradio, or a Python interpreter, chosen from the brief.
+
+While a candidate is open you can preview it, inspect an element and edit it (with undo and redo), share a preview link, or download the project as a zip of the source, components, assets, config, and dependency manifest.
+
+### 3. Measure
+
+Each healthy candidate is benchmarked inside its own sandbox. The default burst is 60 requests. The board shows:
+
+- cold start, p50 and p95 response time, achieved throughput
+- error rate
+- HTML, JavaScript, and CSS weight
+- accessibility, SEO, and best-practice audits
+- whether the project typechecked, how many repairs it needed, and runtime errors
+
+Scores are relative to the other candidates in the run. Weight sliders (performance, reliability, quality, design) re-rank without generating again. A separate judge scores clarity, fit, and polish and can mark a Judge’s pick. You still choose which build to launch.
+
+### 4. Launch
+
+Launch builds a backend for the project you picked:
+
+- a data model adapted from a preset for that business type (ecommerce, SaaS, restaurant, agency, booking, or a generic fallback)
+- one SQLite database for that project, seeded so the dashboard is not empty
+- workflows that can notify, set a field, adjust a number, or create a record when something is created, updated, or changes status
+- a control center: overview, analytics, activity, workflows, and settings, plus a module per collection (table, kanban, or calendar)
+
+A website form submission shows up in the dashboard as it happens. Kanban cards change status when you drag them, and move back if the save fails. The record drawer creates and edits rows and shows validation errors from the API.
+
+The control center follows the spec. A store gets orders, customers, and analytics. A restaurant or clinic gets a calendar. A SaaS project gets subscriptions and revenue. Any collection can still be a table, a board, or a calendar.
 
 ---
 
 ## Quickstart
 
 ```bash
-npm install
-cp .env.template .env.local   # fill in keys
-npm run dev
+pnpm install
+cp .env.template .env.local
+pnpm dev
 ```
 
-Required keys:
+Open the site, sign in, and start from the landing page or `/app`.
+
+Required:
 
 - `E2B_API_KEY` — sandbox runtime ([e2b.dev](https://e2b.dev))
-- At least one LLM provider: `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GROQ_API_KEY`, …
+- `OPENAI_API_KEY` — discovery, generation, judging, and the blueprint
+- `NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY` and `CLERK_SECRET_KEY` — sign-in. Building a project requires a signed-in user.
 
 Optional:
 
-- `MORPH_API_KEY` — faster / cheaper code-editing for mutation step
-- `SUPABASE_URL` / `SUPABASE_ANON_KEY` — auth + run history
-- `KV_REST_API_URL` / `KV_REST_API_TOKEN` — rate limit + short URLs
+- `GOOGLE_GENERATIVE_AI_API_KEY` — Gemini candidates in the tournament
+- `NVIDIA_API_KEY` — NVIDIA NIM candidate
+- `MORPH_API_KEY` — apply a partial inspect edit. Without it, a revision is kept only when the model returns the whole file.
+- `KV_REST_API_URL` / `KV_REST_API_TOKEN` — rate limiting
+- `EVOSTACK_PLATFORM_DIR` — where per-project SQLite files live (default `./.data/platform`)
 
----
-
-## Status
-
-Early development. Foundation (prompt → one candidate → sandbox) inherited from Fragments. Tournament layer is in progress — see [`PLAN.md`](./PLAN.md) for the build roadmap.
+Screenshots of a real run are in [`docs/screenshots/README.md`](docs/screenshots/README.md). How the pieces fit is in [`PLAN.md`](PLAN.md). The stage map is in [`PHASES.md`](PHASES.md).
 
 ---
 
 ## License
 
-Apache-2.0 (inherited from E2B Fragments).
+Apache-2.0. Forked from [E2B Fragments](https://github.com/e2b-dev/fragments).

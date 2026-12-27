@@ -1,4 +1,7 @@
 import { z } from 'zod'
+import { SERVER_MODELS } from './ai-provider'
+import type { DiversityPair } from './design-diversity'
+import type { ModelUsage } from './model-usage'
 
 export const VARIANTS = [
   {
@@ -6,90 +9,41 @@ export const VARIANTS = [
     label: 'Minimalist',
     sigil: 'M',
     temperature: 0.3,
-    systemSuffix:
-      'Bias toward minimalism, restraint, generous whitespace, and visual silence. Strip ornamentation. A monochrome palette with one careful accent. Prefer simple typography hierarchies.',
   },
   {
     id: 'rich',
     label: 'Editorial',
     sigil: 'E',
     temperature: 0.7,
-    systemSuffix:
-      'Bias toward editorial density: considered typography pairings, layered detail, evocative copy, structured sections, and a magazine-grade rhythm. Use a refined accent color and tasteful texture.',
   },
   {
     id: 'playful',
     label: 'Vivid',
     sigil: 'V',
     temperature: 1.0,
-    systemSuffix:
-      'Bias toward vivid personality: bold color, unexpected layout, decorative motion, and friendly micro-copy. Make the page feel alive without becoming chaotic. Decorative motion must stay legal: never pair spring/inertia with 3+ keyframe arrays.',
   },
 ] as const
 
 export type VariantId = (typeof VARIANTS)[number]['id']
 
 /** Public identity of the model that produced a candidate (shown on tabs / evidence board). */
-export type CandidateModel = { id: string; name: string; providerId: string }
+export type CandidateModel = {
+  id: string
+  name: string
+  providerId: string
+  /** Model id the provider reported for the finished response. */
+  servedId?: string
+  /** Tokens reported for this candidate, retries and redesigns included, with the estimated cost. */
+  usage?: ModelUsage | null
+}
 
 /** A server-side model slot. Every id must also be listed in lib/models.json (getModelClient allowlist). */
 export type BattleModel = CandidateModel & { provider: string; temperature?: number }
 
-const GPT41: BattleModel = { id: 'gpt-4.1', name: 'GPT-4.1', provider: 'OpenAI', providerId: 'openai' }
-const GPT5_MINI: BattleModel = { id: 'gpt-5-mini', name: 'GPT-5 mini', provider: 'OpenAI', providerId: 'openai' }
-
-/**
- * Multi-model battle: each design direction runs on a different provider. The
- * first model whose provider key is configured is tried; on failure the next
- * entry takes over (so a quota-exhausted provider degrades to a distinct
- * OpenAI configuration instead of a dead candidate). gpt-4.1 honours
- * temperature, so the fallbacks still differ in sampling as well as direction.
- * Verified 2026-11-26 against the server keys — see the TOURNAMENT report.
- */
-export const BATTLE_LINEUP: Record<VariantId, BattleModel[]> = {
-  minimal: [
-    { ...GPT41, temperature: 0.3 },
-  ],
-  rich: [
-    { id: 'gemini-3-flash-preview', name: 'Gemini 3 Flash', provider: 'Google', providerId: 'google', temperature: 0.7 },
-    { ...GPT41, temperature: 0.7 },
-  ],
-  // Flash-Lite leads: ~6 s and schema-valid in live runs. MiniMax (NVIDIA NIM) stays as the
-  // second choice — it was the only fast NIM model, but under load it failed fragment
-  // validation ("Web projects require a reusable component") and scored 0.15 with the judge.
-  playful: [
-    { id: 'gemini-3.1-flash-lite', name: 'Gemini 3.1 Flash-Lite', provider: 'Google', providerId: 'google', temperature: 1.0 },
-    { id: 'minimaxai/minimax-m3.1-flash', name: 'MiniMax M3.1 Flash', provider: 'NVIDIA', providerId: 'nvidia', temperature: 1.0 },
-    { ...GPT41, temperature: 1.0 },
-  ],
-}
-
-/** Judge preference: the first entry that is not one of this run's competitors wins the seat. */
-export const JUDGE_CANDIDATES: BattleModel[] = [GPT5_MINI, { id: 'gpt-4o-mini', name: 'GPT-4o mini', provider: 'OpenAI', providerId: 'openai' }, GPT41]
-/** Second judge attempt (required by the spec: never fabricate scores). */
-export const JUDGE_RETRY: BattleModel = GPT41
-
-const PROVIDER_KEYS: Record<string, string[]> = {
-  openai: ['OPENAI_API_KEY'],
-  google: ['GOOGLE_GENERATIVE_AI_API_KEY'],
-  nvidia: ['NVIDIA_API_KEY'],
-}
-
-/** Server-only: is a provider usable with the server's own keys? */
-export function providerConfigured(providerId: string, env: Record<string, string | undefined> = process.env): boolean {
-  const keys = PROVIDER_KEYS[providerId]
-  return Boolean(keys && keys.some((key) => (env[key] || '').trim()))
-}
-
-/** Ordered, de-duplicated attempts for one variant (only providers whose server key exists). */
-export function battleAttempts(id: VariantId, env?: Record<string, string | undefined>): BattleModel[] {
-  const chain = BATTLE_LINEUP[id].filter((m) => providerConfigured(m.providerId, env))
-  return chain.length ? chain : [{ ...GPT41, temperature: VARIANTS.find((v) => v.id === id)?.temperature }]
-}
-
-export function pickJudge(competitorIds: Iterable<string>): BattleModel {
+/** Judge seats, same provider: a model that did not compete in this run goes first. */
+export function judgeAttempts(competitorIds: Iterable<string>): BattleModel[] {
   const used = new Set(competitorIds)
-  return JUDGE_CANDIDATES.find((m) => !used.has(m.id)) ?? GPT41
+  return [...SERVER_MODELS.filter((m) => !used.has(m.id)), ...SERVER_MODELS.filter((m) => used.has(m.id))]
 }
 
 export function publicModel(m: { id: string; name: string; providerId: string }): CandidateModel {
@@ -109,9 +63,16 @@ export const verdictSchema = z.object({
       z.object({
         id: z.enum(['minimal', 'rich', 'playful']),
         clarity: z.number().min(0).max(1),
-        fit: z.number().min(0).max(1),
-        polish: z.number().min(0).max(1),
-        composite: z.number().min(0).max(1),
+        completeness: z.number().min(0).max(1).describe('Every required function and piece of content is really there and works.'),
+        adherence: z.number().min(0).max(1).describe('How fully it realises its OWN assigned design direction.'),
+        identity: z.number().min(0).max(1).describe('Recognisable visual identity.'),
+        layout: z.number().min(0).max(1).describe('Originality of the layout.'),
+        typography: z.number().min(0).max(1),
+        color: z.number().min(0).max(1),
+        composition: z.number().min(0).max(1).describe('Order, pacing and composition of the sections.'),
+        components: z.number().min(0).max(1).describe('Choice and arrangement of components.'),
+        hierarchy: z.number().min(0).max(1),
+        quality: z.number().min(0).max(1).describe('Overall design quality.'),
         comment: z
           .string()
           .describe('One short critique of this candidate, ~10 words.'),
@@ -122,6 +83,10 @@ export const verdictSchema = z.object({
 
 export type JudgeVerdict = z.infer<typeof verdictSchema>
 
+/** The judge's design criteria; their mean is the public "polish" score. */
+export const DESIGN_CRITERIA = ['identity', 'layout', 'typography', 'color', 'composition', 'components', 'hierarchy', 'quality'] as const
+export type DesignCriteria = Record<(typeof DESIGN_CRITERIA)[number] | 'completeness' | 'adherence', number>
+
 /** Scores are null when the judge was unavailable — never fabricated. */
 export type VerdictScore = {
   id: VariantId
@@ -130,6 +95,10 @@ export type VerdictScore = {
   polish: number | null
   composite: number | null
   comment: string
+  /** The judge's detailed marks behind fit (completeness, adherence) and polish (the rest). */
+  criteria?: DesignCriteria
+  /** Taken off polish because the source measurably duplicates another candidate. */
+  duplicationPenalty?: number
 }
 
 export type Verdict = {
@@ -140,6 +109,10 @@ export type Verdict = {
   /** true when both judge attempts failed; scores are null and nothing was invented. */
   provisional?: boolean
   judge?: CandidateModel | null
+  /** Measured from the generated source (lib/design-diversity.ts), not an opinion of the judge. */
+  diversity?: DiversityPair<VariantId>[]
+  /** One plain sentence about how different the three designs are. */
+  diversityNote?: string
 }
 
 export type TournamentEvent =

@@ -1,7 +1,7 @@
 'use client'
 
 import { AreaChart, BarList, formatAxisDate, formatValue, type ValueFormat } from './charts'
-import { KpiCard, KpiSkeleton, Panel, kpiContext, useMetrics } from './overview'
+import { KpiCard, KpiSkeleton, MetricsError, Panel, kpiContext, useMetrics } from './overview'
 import { Skeleton } from '@/components/ui/skeleton'
 import type { Blueprint, ChartSeries } from '@/lib/platform/types'
 import { cn } from '@/lib/utils'
@@ -47,7 +47,7 @@ function ChartCard({ series, blueprint }: { series: ChartSeries; blueprint: Blue
   const subtitle =
     series.kind === 'timeseries'
       ? `${formatValue(total, format)} total · ${formatValue(total / days, format)} / day${peak && peak.y > 0 ? ` · peak ${formatAxisDate(peak.x)}` : ''}`
-      : `${series.points.length} groups · ${formatValue(total, format)} total`
+      : total === 0 ? 'No records yet' : `${series.points.length} groups · ${formatValue(total, format)} total`
   return (
     <Panel
       title={series.label}
@@ -77,7 +77,7 @@ function ChartCard({ series, blueprint }: { series: ChartSeries; blueprint: Blue
 }
 
 export function Analytics({ projectId, blueprint, counts, refreshKey }: { projectId: string; blueprint: Blueprint; counts: Record<string, number>; refreshKey: number }) {
-  const { data, error, loading } = useMetrics(projectId, refreshKey)
+  const { data, error, loading, retry } = useMetrics(projectId, refreshKey)
   const charts = data?.charts ?? []
   const totalRecords = Object.values(counts).reduce((a, b) => a + b, 0)
 
@@ -88,7 +88,7 @@ export function Analytics({ projectId, blueprint, counts, refreshKey }: { projec
           ? Array.from({ length: 4 }).map((_, i) => <KpiSkeleton key={i} />)
           : (data?.metrics ?? []).map((m, i) => <KpiCard key={m.key} metric={m} index={i} context={kpiContext(m, blueprint, charts, counts)} />)}
       </div>
-      {error && !data && <p className="rounded-lg border border-dashed border-border px-3 py-2 text-xs text-muted-foreground">Metrics unavailable: {error}</p>}
+      {error && <MetricsError message={error} stale={!!data} onRetry={retry} />}
 
       <div className="grid grid-cols-1 gap-3 xl:grid-cols-2">
         {loading

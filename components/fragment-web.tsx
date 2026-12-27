@@ -1,5 +1,6 @@
 import { InspectToolbar } from './inspect-panel'
 import { CopyButton } from './ui/copy-button'
+import { healthFailureSummary } from '@/lib/candidate-health'
 import { Button } from '@/components/ui/button'
 import {
   Tooltip,
@@ -15,6 +16,7 @@ import {
   livePayload,
   stableInspectSrc,
 } from '@/lib/inspect'
+import { platformConfig } from '@/lib/platform/site-config'
 import type { PlatformMeta } from '@/lib/platform/types'
 import { projectIdFromPath } from '@/lib/projects'
 import { ExecutionResultWeb } from '@/lib/types'
@@ -26,25 +28,6 @@ const DATA_SOURCE = 'evostack-data'
 const COLLECTION_KEY = /^[a-z][a-z0-9_]{0,39}$/
 const LIST_PARAMS = ['q', 'sort', 'dir', 'limit', 'offset', 'status'] as const
 type PreviewReply = (message: Record<string, unknown>) => void
-
-/** The public slice of a blueprint a generated website may target: schema only, never records. */
-function platformConfig(meta: PlatformMeta, apiBase: string) {
-  return {
-    projectId: meta.projectId,
-    apiBase,
-    appName: meta.appName,
-    collections: meta.blueprint.collections
-      .filter((c) => c.publicCreate || c.publicRead)
-      .map((c) => ({
-        key: c.key,
-        label: c.label,
-        singular: c.singular,
-        publicCreate: c.publicCreate,
-        publicRead: c.publicRead,
-        fields: c.fields.map((f) => ({ key: f.key, label: f.label, type: f.type, options: f.options, publicWritable: f.publicWritable, required: f.required })),
-      })),
-  }
-}
 
 const platformMetaCache = new Map<string, { expires: number; meta: Promise<PlatformMeta | null> }>()
 function platformMeta(projectId: string): Promise<PlatformMeta | null> {
@@ -78,6 +61,8 @@ async function relayPlatformData(data: { type?: unknown; id?: unknown; collectio
   if (!projectId) return ack({ ok: false, fallback: true, error: 'not_connected' })
   const collection = typeof data.collection === 'string' && COLLECTION_KEY.test(data.collection) ? data.collection : null
   if (!collection) return ack({ ok: false, status: 400, error: 'invalid_collection' })
+  // Tells the site the request is on its way: a slow answer must not make it send the form a second time.
+  reply({ type: 'data-pending', id })
   const url = `/api/p/${encodeURIComponent(projectId)}/records/${collection}`
   // Anonymous + `x-evo-source: website` = public semantics: generated code never borrows the owner's session.
   let res: Response
@@ -143,9 +128,19 @@ export function FragmentWeb({
   const [iframeBox, setIframeBox] = useState<DOMRect | null>(null)
   const selectionRef = useRef(selection)
   selectionRef.current = selection
+  // While Inspect is open the iframe keeps its URL so background preview refreshes cannot remount it
+  // mid-edit. The user's own applied edit is different: once Apply has finished, its new preview is
+  // the result to show. Staying on the old sandbox displayed the pre-edit page until Inspect closed.
+  const [appliedSrc, setAppliedSrc] = useState<string | null>(null)
+  const [wasApplying, setWasApplying] = useState(applying)
+  if (wasApplying !== applying) {
+    setWasApplying(applying)
+    if (wasApplying && !applying && inspectEnabled) setAppliedSrc(result.url)
+  }
+  if (!inspectEnabled && appliedSrc !== null) setAppliedSrc(null)
   const srcRef = useRef(result.url)
   if (!inspectEnabled) srcRef.current = result.url
-  const iframeSrc = stableInspectSrc(srcRef.current, result.url, inspectEnabled)
+  const iframeSrc = inspectEnabled && appliedSrc ? appliedSrc : stableInspectSrc(srcRef.current, result.url, inspectEnabled)
 
   function refreshIframe() {
     documentLoadedRef.current = false
@@ -168,6 +163,13 @@ export function FragmentWeb({
     const timer = window.setTimeout(() => setPreviewState((state) => state === 'loading' ? 'unconfirmed' : state), 45_000)
     return () => window.clearTimeout(timer)
   }, [iframeSrc, iframeKey])
+
+  // The same preview answered again after an outage: replace the half-loaded page.
+  const [shownResult, setShownResult] = useState(result)
+  if (shownResult !== result) {
+    setShownResult(result)
+    if (previewState === 'unconfirmed' && !inspectEnabled) setIframeKey((key) => key + 1)
+  }
 
   useEffect(() => {
     function onMessage(event: MessageEvent) {
@@ -304,7 +306,7 @@ export function FragmentWeb({
       </div>
       {result.health?.state === 'FAILED' ? (
         <p role="alert" className="m-3 rounded-lg bg-destructive/5 px-3 py-3 text-xs leading-relaxed text-destructive border border-destructive/20">
-          {result.health.log.slice(-3).join(' · ')}
+          {healthFailureSummary(result.health.log).split('\n').join(' · ')}
         </p>
       ) : null}
       <div className="p-3 border-t border-border bg-card">

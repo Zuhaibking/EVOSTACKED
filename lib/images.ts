@@ -22,9 +22,12 @@ export {
   type ImageCandidate,
 } from './images-shared'
 
-const REF_RE = /evo-image:\/\/([^"'`\r\n)]+)/gi
+// A reference may sit in a template literal: `evo-image://portrait of ${person.name}`. The whole
+// reference, interpolations included, is one match, so the rewrite never leaves a stray `)}`
+// behind the resolved path (that produced src="/evo-images/x.jpg)}" and broken images).
+const REF_RE = /evo-image:\/\/((?:\$\{[^}\r\n]*\}|[^"'`\r\n)])+)/gi
 const MIN_BYTES = 2048
-const MAX_BYTES = 8 * 1024 * 1024
+const MAX_BYTES = 2.5 * 1024 * 1024
 const MAX_REDIRECTS = 5
 const DOWNLOAD_TRIES = 5
 const IMAGE_QUERY_CONCURRENCY = 3
@@ -84,8 +87,9 @@ export function extractImageQueries(code: string): string[] {
   return found
 }
 
+/** The searchable text of a reference: runtime interpolations cannot be searched, so only the literal words count. */
 export function normalizeQuery(raw: string): string {
-  return raw.replace(/\s+/g, ' ').trim()
+  return raw.replace(/\$\{[^}\r\n]*\}/g, ' ').replace(/\s+/g, ' ').trim()
 }
 
 export function rewriteImageRefs(
@@ -153,9 +157,28 @@ export function validateImageBytes(
   return magic
 }
 
+/**
+ * The photo already chosen for a query. Every edit builds a new preview and asks for the same
+ * photos again; searching again could return a different picture on a page nobody asked to change.
+ * ponytail: per process and capped; after a restart the queries are searched once more.
+ */
+const chosenPhotos = new Map<string, ImageAsset>()
+const CHOSEN_LIMIT = 150
+/** Photos in use per project, so the candidates of one brief do not all show the same picture. */
+const projectPhotos = new Map<string, Set<string>>()
+
+function photosOf(project: string): Set<string> {
+  const used = projectPhotos.get(project) ?? new Set<string>()
+  projectPhotos.delete(project)
+  projectPhotos.set(project, used)
+  if (projectPhotos.size > 50) projectPhotos.delete(projectPhotos.keys().next().value!)
+  return used
+}
+
 export async function resolveImages(
   files: WrittenFile[],
   parentSignal?: AbortSignal,
+  scope?: { project: string; candidate: string },
 ): Promise<ResolveImagesResult> {
   const queries = Array.from(
     new Set(files.flatMap((f) => extractImageQueries(f.file_content))),
@@ -175,6 +198,9 @@ export async function resolveImages(
     signal.addEventListener('abort', onAbort, { once: true })
   })
 
+  const theme = imageTheme(queries)
+  const taken = scope ? photosOf(scope.project) : new Set<string>()
+  const keyOf = (query: string) => (scope ? JSON.stringify([scope.project, scope.candidate, query]) : query)
   const outcomes: (ImageAsset | null | undefined)[] = new Array(queries.length)
   let nextQuery = 0
   const runQuery = async () => {
@@ -185,8 +211,14 @@ export async function resolveImages(
       try {
         // Snapshot so in-flight queries keep today's provider order and cannot
         // steal a photo another query has not finished selecting.
-        const asset = await Promise.race([resolveOne(query, new Map(byUrl), signal), stopped])
+        const known = chosenPhotos.get(keyOf(query))
+        if (known) taken.add(known.source)
+        const asset = known ?? await Promise.race([resolveOne(query, new Map(byUrl), signal, theme, taken), stopped])
         if (signal.aborted) return
+        if (asset && !known) {
+          chosenPhotos.set(keyOf(query), asset)
+          if (chosenPhotos.size > CHOSEN_LIMIT) chosenPhotos.delete(chosenPhotos.keys().next().value!)
+        }
         outcomes[index] = asset
         if (asset) byUrl.set(asset.source, asset)
         else console.warn(`[images] omitted: no real image for "${query}"`)
@@ -202,6 +234,20 @@ export async function resolveImages(
   try {
     await Promise.all(Array.from({ length: Math.min(IMAGE_QUERY_CONCURRENCY, queries.length) }, () => runQuery()))
   } finally { signal.removeEventListener('abort', onAbort) }
+
+  // Nothing relevant was found: repeat the closest photo of this site rather than show an
+  // unrelated one or leave an empty frame.
+  const found = outcomes.filter((asset): asset is ImageAsset => Boolean(asset))
+  const uses = new Map<string, number>()
+  for (let index = 0; index < queries.length && found.length; index++) {
+    if (outcomes[index]) continue
+    const words = subjectWords(queries[index])
+    const rank = (asset: ImageAsset) => subjectWords(asset.query).filter((word) => words.includes(word)).length * 2 - (uses.get(asset.source) ?? 0) * 3
+    const best = found.reduce((a, b) => (rank(b) > rank(a) ? b : a))
+    uses.set(best.source, (uses.get(best.source) ?? 0) + 1)
+    outcomes[index] = { ...best, query: queries[index] }
+    console.log(`[images] no match for "${queries[index]}" — repeating ${best.file}`)
+  }
 
   // Same dedup as the old sequential loop: the earliest query keeps the file.
   const seenSource = new Map<string, ImageAsset>()
@@ -259,41 +305,115 @@ async function resolveOne(
   query: string,
   byUrl: Map<string, ImageAsset>,
   signal: AbortSignal,
+  theme: string | null = null,
+  taken: Set<string> = new Set(),
 ): Promise<ImageAsset | null> {
   console.log(`[images] query: ${query}`)
-  const attempts = searchQueries(query)
+  const attempts = themedQueries(query, theme)
+  // Relevant photos only, unused ones first.
+  const pick = (candidates: ImageCandidate[]) => {
+    const ranked = rankCandidates(query, candidates.filter((c) => isRelevantPhoto(c, query, theme)))
+    return [...ranked.filter((c) => !taken.has(c.url)), ...ranked.filter((c) => taken.has(c.url))]
+  }
 
   for (const q of attempts) {
     signal.throwIfAborted()
-    const openverse = rankCandidates(query, await searchOpenverse(q, signal))
-    const fromOpen = await pickDownload(query, 'openverse', openverse, byUrl, signal)
+    const openverse = pick(await searchOpenverse(q, signal))
+    const fromOpen = await pickDownload(query, 'openverse', openverse, byUrl, signal, taken)
     if (fromOpen) return fromOpen
   }
 
   console.log('[images] fallback: wikimedia')
   for (const q of attempts) {
     signal.throwIfAborted()
-    const wiki = rankCandidates(query, await searchWikimedia(q, signal))
-    const fromWiki = await pickDownload(query, 'wikimedia', wiki, byUrl, signal)
+    const wiki = pick(await searchWikimedia(q, signal))
+    const fromWiki = await pickDownload(query, 'wikimedia', wiki, byUrl, signal, taken)
     if (fromWiki) return fromWiki
   }
+
+  // The Met and Cleveland are art collections: only useful when the page asks for art.
+  if (!ART_QUERY.test(query)) return null
 
   console.log('[images] fallback: met')
   for (const q of attempts) {
     signal.throwIfAborted()
-    const met = rankCandidates(query, await searchMet(q, signal))
-    const fromMet = await pickDownload(query, 'met', met, byUrl, signal)
+    const met = pick(await searchMet(q, signal))
+    const fromMet = await pickDownload(query, 'met', met, byUrl, signal, taken)
     if (fromMet) return fromMet
   }
 
   console.log('[images] fallback: cleveland')
   for (const q of attempts) {
     signal.throwIfAborted()
-    const cleveland = rankCandidates(query, await searchCleveland(q, signal))
-    const fromCleveland = await pickDownload(query, 'cleveland', cleveland, byUrl, signal)
+    const cleveland = pick(await searchCleveland(q, signal))
+    const fromCleveland = await pickDownload(query, 'cleveland', cleveland, byUrl, signal, taken)
     if (fromCleveland) return fromCleveland
   }
   return null
+}
+
+const ART_QUERY = /\b(paintings?|artworks?|sculptures?|engravings?|museum|drawings?|etchings?|illustrations?|posters?|antique|statues?)\b/i
+/** Scans and archive material that full-text search returns for almost any word. */
+const NOT_A_PHOTO = /\b(LCCN\d*|internet archive|book illustrations?|book images?|biodiversity heritage|engravings?|lithographs?|etchings?|paintings?|drawings?|manuscripts?|title pages?|posters?|follies|magazine covers?|advertis\w+|newspapers?|catalogs?|catalogues?|census|official portrait|postage stamps?|logos?|diagrams?|maps? of|coats? of arms|screenshots?)\b|-IA\)|\bv\d+n\d+\b/i
+
+/** "Dharma Specialty Coffee, North Road" is a picture of a shopfront, not of coffee. */
+const STREET_VIEW = /\b(road|street|avenue|facade|storefront|shopfront|shop front|exterior|buildings?|station|halloween|costumes?)\b/i
+
+/** Finds, museum pieces and period prints: right word, wrong picture for a living business. */
+const ARCHIVE_PIECE = /\b(fragments?|sherds?|\w+sherd|shards?|excavat\w+|archaeolog\w+|neolithic|(iron|bronze|stone) age|medieval|roman|ancient|centur(y|ies)|reservation|tribes?|tribal|native american|1[0-8]\d\d|19[0-6]\d)\b/i
+
+/**
+ * Words that describe rather than name the subject. "Indian" alone matched a mountain beside an
+ * Indian Reservation, and "woman portrait" matches any archive, so they never prove relevance.
+ */
+const QUALIFIERS = new Set('indian italian french japanese chinese thai mexican spanish greek turkish korean vietnamese american british english german african asian european mediterranean cornish woman women man men person people portrait hand owner documentary editorial overhead closeup close natural warm contemporary handmade artisan single fresh'.split(' '))
+
+const stem = (word: string) => (word.length > 3 && word.endsWith('s') && !word.endsWith('ss') ? word.slice(0, -1) : word)
+
+/** The words of a query that say what is in the picture. */
+function subjectWords(query: string): string[] {
+  return [...new Set(queryWords(query).filter(isAnchorWord).map(stem))]
+}
+
+/** What the whole site is about: the subject word shared by at least half of its photo queries. */
+export function imageTheme(queries: string[]): string | null {
+  if (queries.length < 3) return null
+  const counts = new Map<string, number>()
+  for (const query of queries) for (const word of subjectWords(query)) if (!QUALIFIERS.has(word)) counts.set(word, (counts.get(word) ?? 0) + 1)
+  const [word, count] = [...counts].sort((a, b) => b[1] - a[1])[0] ?? ['', 0]
+  return count >= queries.length / 2 ? word : null
+}
+
+/**
+ * One matching word is not relevance: "Costa Rica coffee bag" matched a toucan photographed in
+ * Costa Rica. A photo must show the site's subject when the query names it, and otherwise at
+ * least two of the query's subject words. Descriptions mention too much to count.
+ */
+export function isRelevantPhoto(c: ImageCandidate, query: string, theme: string | null): boolean {
+  const text = [c.title || '', ...(c.tags || [])].join(' ')
+  if (!ART_QUERY.test(query) && NOT_A_PHOTO.test(`${text} ${c.description || ''}`)) return false
+  if (!ART_QUERY.test(query) && ARCHIVE_PIECE.test(text) && !ARCHIVE_PIECE.test(query)) return false
+  // Geograph is a survey of British places: its restaurant pictures are building exteriors.
+  if ((STREET_VIEW.test(c.title || '') || /geograph/i.test(c.url)) && !STREET_VIEW.test(query)) return false
+  // On Wikimedia Commons, PNG/SVG/GIF files are nearly always diagrams, logos or screenshots.
+  if (c.provider === 'wikimedia' && /\.(png|svg|gif)(\.|\?|$)/i.test(c.url)) return false
+  const all = subjectWords(query)
+  if (!all.length) return true
+  const named = all.filter((word) => !QUALIFIERS.has(word))
+  const words = named.length ? named : all
+  const present = new Set(textTokens(text).map(stem))
+  if (theme && words.includes(theme)) return present.has(theme)
+  return words.filter((word) => present.has(word)).length >= Math.min(2, words.length)
+}
+
+/** Full-text search needs every word to match, so a themed query also tries short "subject + detail" pairs. */
+function themedQueries(query: string, theme: string | null): string[] {
+  const all = searchQueries(query)
+  const words = subjectWords(query)
+  if (!theme || !words.includes(theme)) return all
+  const pairs = words.filter((word) => word !== theme).map((word) => `${theme} ${word}`)
+  const kept = all.filter((q) => textTokens(q).map(stem).includes(theme)).slice(0, 3)
+  return [...new Set([...kept, ...pairs.slice(-4).reverse(), theme])]
 }
 
 const MAX_SEARCH_VARIANTS = 8
@@ -486,6 +606,7 @@ async function pickDownload(
   candidates: ImageCandidate[],
   byUrl: Map<string, ImageAsset>,
   signal: AbortSignal,
+  taken: Set<string> = new Set(),
 ): Promise<ImageAsset | null> {
   signal.throwIfAborted()
   if (!candidates.length) return null
@@ -499,6 +620,7 @@ async function pickDownload(
       console.log(`[images] downloaded: ${reused.path} (reused)`)
       return { ...reused, query }
     }
+    taken.add(cand.url)
     const got = await downloadImage(cand.url, signal)
     signal.throwIfAborted()
     if (!got) continue
