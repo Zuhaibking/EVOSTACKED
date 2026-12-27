@@ -20,7 +20,8 @@ export async function killSandboxes(sbxIds: readonly (string | null | undefined)
 /** The preview service was not reached, which says nothing about the project itself. */
 export function isPreviewUnreachable(error: unknown): boolean {
   const { code } = (error ?? {}) as { code?: string }
-  return code === 'PREVIEW_UNREACHABLE' || code === 'PREVIEW_TIMEOUT'
+  // The request itself failed: EvoStack's own server was restarting or the connection dropped.
+  return error instanceof TypeError || code === 'PREVIEW_UNREACHABLE' || code === 'PREVIEW_TIMEOUT'
 }
 
 /** Shared by tournament previews, chat regeneration, and inspector edits. */

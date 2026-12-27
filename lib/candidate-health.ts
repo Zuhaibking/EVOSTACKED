@@ -23,8 +23,9 @@ export function candidateHealthLabel(
   status: string,
   health?: CandidateHealth,
   sandboxStatus?: 'starting' | 'ready' | 'error',
+  offline = false,
 ): string | null {
-  if (sandboxStatus === 'error') return 'Preview failed'
+  if (sandboxStatus === 'error') return offline ? 'Preview offline' : 'Preview failed'
   if (sandboxStatus === 'starting') return 'Preparing preview'
   if (sandboxStatus === 'ready') return 'Preview ready'
   if (status === 'generating' || status === 'pending' || status === 'judging' || status === 'error') {

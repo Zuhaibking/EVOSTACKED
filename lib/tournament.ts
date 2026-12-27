@@ -115,6 +115,9 @@ export type Verdict = {
   diversityNote?: string
 }
 
+/** Shown when a run's designs exist nowhere any more: not in the browser, on the server or in a preview. */
+export const LOST_RUN = 'These designs were not saved before EvoStack closed, and no copy is left on the server. Generate again to replace them.'
+
 export type TournamentEvent =
   | { type: 'candidate_start'; id: VariantId; label: string; sigil: string; model?: CandidateModel; note?: string }
   | { type: 'candidate_chunk'; id: VariantId; fragment: any; model?: CandidateModel }

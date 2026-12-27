@@ -11,6 +11,8 @@ import { getModelClient, LLMModel, LLMModelConfig, modelRejection, hasOwnApiKey,
 import { projectSpecSchema, type ProjectSpec } from '@/lib/platform/types'
 import { getUserId } from '@/lib/server-auth'
 import { toPrompt } from '@/lib/prompt'
+import { recoverRun } from '@/lib/run-recovery'
+import { loadRun, saveRun } from '@/lib/run-store'
 import ratelimit, { OWN_KEY_LIMIT_MULTIPLIER, rateLimitKey } from '@/lib/ratelimit'
 import { assertGeneratedFragment, fragmentCodeText, fragmentSchema as schema, fragmentSourceText, generatedFragmentSchema, type FragmentSchema } from '@/lib/schema'
 import { Templates } from '@/lib/templates'
@@ -21,6 +23,7 @@ import {
   verdictSchema,
   DESIGN_CRITERIA,
   judgeAttempts,
+  LOST_RUN,
   publicModel,
   type BattleModel,
   type DesignCriteria,
@@ -54,6 +57,7 @@ type RunArgs = {
 }
 type Subscriber = { send: (event: TournamentEvent) => void; close: () => void }
 type TournamentJob = {
+  key: string
   latest: Map<VariantId, TournamentEvent>
   verdict?: Extract<TournamentEvent, { type: 'verdict' }>
   done: boolean
@@ -61,8 +65,8 @@ type TournamentJob = {
   abort: AbortController
   subscribers: Set<Subscriber>
 }
-// ponytail: this cache survives refresh in one local server process only.
-// Upgrade: use a durable worker/store before running across restarts or hosts.
+// ponytail: generation itself runs in this one process. Finished designs are also written to disk
+// (lib/run-store.ts), so they outlive it; running on several hosts needs a shared store.
 const processState = globalThis as typeof globalThis & { __evoTournamentJobs?: Map<string, TournamentJob> }
 const jobs = processState.__evoTournamentJobs ??= new Map<string, TournamentJob>()
 const JOB_TTL = 60 * 60 * 1000
@@ -80,7 +84,7 @@ async function identity(projectID: unknown, runID: unknown) {
   if (typeof projectID !== 'string' || !ID.test(projectID) || typeof runID !== 'string' || !ID.test(runID)) {
     return { response: Response.json({ error: 'Invalid project or generation ID.' }, { status: 400 }) }
   }
-  return { key: JSON.stringify([owner, projectID, runID]) }
+  return { key: JSON.stringify([owner, projectID, runID]), owner, projectID, runID }
 }
 
 export async function GET(req: Request) {
@@ -89,7 +93,54 @@ export async function GET(req: Request) {
   if (access.response) return access.response
   pruneJobs()
   const job = jobs.get(access.key!)
-  return job ? subscribe(job) : Response.json({ error: 'This generation is no longer available. Start a new run to continue building.' }, { status: 404 })
+  if (job) return subscribe(job)
+  try {
+    const events = await savedEvents(access.key!, access.owner!, access.projectID!, access.runID!)
+    if (events) return subscribe({ ...finishedJob(access.key!), latest: new Map(events.flatMap((event) => 'id' in event ? [[event.id, event]] : [])), verdict: events.find((event) => event.type === 'verdict') })
+  } catch (error) {
+    console.warn('[tournament] saved designs could not be looked up:', error instanceof Error ? error.name : 'error')
+    return Response.json({ error: 'Your saved designs could not be reached right now. Check the connection, then reopen the project or retry.' }, { status: 503 })
+  }
+  return Response.json({ error: LOST_RUN }, { status: 404 })
+}
+
+const finishedJob = (key: string): TournamentJob => ({ key, latest: new Map(), done: true, abort: new AbortController(), subscribers: new Set() })
+
+const restoring = new Map<string, Promise<TournamentEvent[] | null>>()
+
+/** A run this process does not know: first from disk, then from its paused previews. Never from a model. */
+function savedEvents(key: string, owner: string, projectID: string, runID: string): Promise<TournamentEvent[] | null> {
+  const current = restoring.get(key)
+  if (current) return current
+  const next = (async () => {
+    const saved = await loadRun(key)
+    if (saved?.done) return saved.events
+    const events = new Map<VariantId, TournamentEvent>()
+    let unreadable: VariantId[] = []
+    for (const event of saved?.events ?? []) if ('id' in event) events.set(event.id, event)
+    if (VARIANTS.some((variant) => events.get(variant.id)?.type !== 'candidate_done')) {
+      const recovered = await recoverRun(owner, projectID, runID)
+      for (const [id, fragment] of Object.entries(recovered.found) as [VariantId, FragmentSchema][]) {
+        if (events.get(id)?.type !== 'candidate_done') events.set(id, { type: 'candidate_done', id, fragment })
+      }
+      unreadable = recovered.unreadable.filter((id) => events.get(id)?.type !== 'candidate_done')
+      for (const id of unreadable) events.set(id, { type: 'candidate_error', id, error: 'This design is saved, but could not be read right now. Reopen the project to try again.' })
+    }
+    if (![...events.values()].some((event) => event.type === 'candidate_done')) {
+      if (unreadable.length) throw new Error('Saved previews did not answer')
+      return null
+    }
+    for (const variant of VARIANTS) {
+      if (!events.has(variant.id)) events.set(variant.id, { type: 'candidate_error', id: variant.id, error: 'This design was not finished before EvoStack stopped. Generate again to replace it.' })
+    }
+    const verdict = saved?.events.find((event) => event.type === 'verdict')
+    const all = [...events.values(), ...(verdict ? [verdict] : [])]
+    if (!unreadable.length) await saveRun(key, { done: true, events: all })
+    console.log(`[tournament] restored ${[...events.values()].filter((event) => event.type === 'candidate_done').length} of ${VARIANTS.length} designs for ${projectID}`)
+    return all
+  })().finally(() => restoring.delete(key))
+  restoring.set(key, next)
+  return next
 }
 
 export async function DELETE(req: Request) {
@@ -162,7 +213,7 @@ export async function POST(req: Request) {
     if (oldestDone) jobs.delete(oldestDone[0])
     else return Response.json({ error: 'Too many builds are running. Wait for a build to finish or stop one.' }, { status: 429 })
   }
-  const job: TournamentJob = { latest: new Map(), done: false, abort: new AbortController(), subscribers: new Set() }
+  const job: TournamentJob = { key: access.key!, latest: new Map(), done: false, abort: new AbortController(), subscribers: new Set() }
   jobs.set(access.key!, job)
   void runJob(job, args)
   return subscribe(job)
@@ -172,12 +223,19 @@ function emit(job: TournamentJob, event: TournamentEvent) {
   if (job.done) return
   if ('id' in event) job.latest.set(event.id, event)
   if (event.type === 'verdict') job.verdict = event
+  if (event.type === 'candidate_done' || event.type === 'candidate_error' || event.type === 'verdict') persist(job, false)
   for (const subscriber of job.subscribers) subscriber.send(event)
+}
+
+function persist(job: TournamentJob, done: boolean) {
+  const settled = [...job.latest.values()].filter((event) => event.type === 'candidate_done' || event.type === 'candidate_error')
+  void saveRun(job.key, { done, events: job.verdict ? [...settled, job.verdict] : settled })
 }
 
 function finish(job: TournamentJob) {
   if (job.done) return
   emit(job, { type: 'tournament_done' })
+  persist(job, true)
   job.done = true
   job.completedAt = Date.now()
   for (const subscriber of [...job.subscribers]) subscriber.close()

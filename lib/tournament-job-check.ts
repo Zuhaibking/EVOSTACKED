@@ -1,10 +1,14 @@
 import assert from 'node:assert/strict'
+import { mkdtempSync, readdirSync, rmSync } from 'node:fs'
 import { createRequire } from 'node:module'
-import { resolve } from 'node:path'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
 import { build } from 'esbuild'
 import type { FragmentSchema } from './schema'
 
 async function check() {
+  const dataDir = mkdtempSync(join(tmpdir(), 'evo-runs-'))
+  process.env.EVOSTACK_PLATFORM_DIR = dataDir
   type Variant = 'minimal' | 'rich' | 'playful'
   const fragment = (id: Variant): FragmentSchema => ({
     commentary: '', template: 'nextjs-developer', title: id, description: '',
@@ -20,6 +24,15 @@ async function check() {
     userId: 'owner-fixture' as string | null,
     rateCalls: 0,
     judges: 0,
+    /** What the preview sandboxes still hold; 'offline' when the service does not answer. */
+    previews: {} as Partial<Record<Variant, FragmentSchema>> | 'offline',
+    unreadable: [] as Variant[],
+    recoveries: 0,
+    async recover() {
+      fixture.recoveries++
+      if (fixture.previews === 'offline') throw new TypeError('fetch failed')
+      return { found: fixture.previews, unreadable: fixture.unreadable }
+    },
     /** Overrides what a direction delivers; gets the system prompt, so it can react to a rejection. */
     design: null as null | ((id: Variant, system: string) => FragmentSchema),
     stream(args: { system: string; abortSignal: AbortSignal }) {
@@ -55,12 +68,13 @@ async function check() {
       const mocks: Record<string, string> = {
         '@clerk/nextjs/server': `export async function auth(){return {userId:globalThis.__evoTournamentFixture.userId}}`,
         '@/lib/models': `export function getModelClient(){return 'fixture-model'};export function modelRejection(){return null};export function hasOwnApiKey(c){return Boolean(c&&typeof c.apiKey==='string'&&c.apiKey.trim())};export function sanitizeModelParams(){return {}}`,
+        '@/lib/run-recovery': `export async function recoverRun(){return globalThis.__evoTournamentFixture.recover()}`,
         '@/lib/prompt': `export function toPrompt(){return 'Fixture template'}`,
         '@/lib/ratelimit': `export default async function ratelimit(){globalThis.__evoTournamentFixture.rateCalls++;return false};export const OWN_KEY_LIMIT_MULTIPLIER=10;export function rateLimitKey(){return 'fixture'}`,
         // streamObject is synchronous in ai v7 (the route no longer awaits it); generateObject stays async.
         ai: `export function streamObject(args){return globalThis.__evoTournamentFixture.stream(args)};export async function generateObject(){return globalThis.__evoTournamentFixture.judge()}`,
       }
-      b.onResolve({ filter: /^(@clerk\/nextjs\/server|@\/lib\/(models|prompt|ratelimit)|ai)$/ }, args => ({ path: args.path, namespace: 'fixture' }))
+      b.onResolve({ filter: /^(@clerk\/nextjs\/server|@\/lib\/(models|prompt|run-recovery|ratelimit)|ai)$/ }, args => ({ path: args.path, namespace: 'fixture' }))
       b.onLoad({ filter: /.*/, namespace: 'fixture' }, args => ({ contents: mocks[args.path], loader: 'js' }))
     } }],
   })
@@ -183,16 +197,60 @@ async function check() {
     const registry = globals.__evoTournamentJobs!
     const completedJob = registry.get(JSON.stringify(['owner-fixture', body.projectID, body.runID]))!
     completedJob.completedAt = Date.now() - 3_600_001
-    assert.equal((await action('GET')).status, 404, 'Completed entries expire after the bounded TTL')
+    const expired = await action('GET')
+    assert.equal(registry.has(JSON.stringify(['owner-fixture', body.projectID, body.runID])), false, 'Completed entries expire after the bounded TTL')
+    assert.deepEqual(events(await expired.text()), replay, 'An expired run comes back from disk exactly as it finished')
+
+    // The server restarts: nothing is left in memory.
+    const parked = [...registry]
+    registry.clear()
+    const judgesSoFar = fixture.judges, recoveriesSoFar = fixture.recoveries
+    assert.deepEqual(events(await (await action('GET')).text()), replay)
+    fixture.userId = 'another-owner'
+    assert.equal((await action('GET')).status, 404, 'A saved run stays private to its owner')
+    fixture.userId = 'owner-fixture'
+    // One preview does not answer: the others open now, and the next visit looks again.
+    fixture.previews = { minimal: fragment('minimal') }
+    fixture.unreadable = ['rich', 'playful']
+    const partly = events(await (await action('GET', 'only-in-previews')).text())
+    assert.equal(partly.filter((e) => e.type === 'candidate_error' && /could not be read right now/.test(e.error)).length, 2)
+    fixture.unreadable = []
+    fixture.previews = { minimal: fragment('minimal'), rich: fragment('rich') }
+    const pair = await Promise.all([action('GET', 'only-in-previews'), action('GET', 'only-in-previews')])
+    const restored = events(await pair[0].text())
+    assert.deepEqual(events(await pair[1].text()), restored)
+    assert.deepEqual(restored.map((e) => [e.type, e.id]), [['candidate_done', 'minimal'], ['candidate_done', 'rich'], ['candidate_error', 'playful'], ['tournament_done', undefined]])
+    assert.equal(fixture.recoveries, recoveriesSoFar + 3, 'Two tabs share one recovery')
+    await (await action('GET', 'only-in-previews')).text()
+    assert.equal(fixture.recoveries, recoveriesSoFar + 3, 'A recovered run is saved')
+    fixture.previews = 'offline'
+    assert.equal((await action('GET', 'cannot-look')).status, 503, 'Not being able to look is not the same as lost')
+    fixture.previews = {}
+    assert.equal((await action('GET', 'cannot-look')).status, 404)
+    // Stopped halfway: the design that finished survives, the others say so, and no model is called.
+    const half = await post({ runID: 'half-done' })
+    await half.body!.cancel()
+    streams.at(-3)!.release()
+    await new Promise(resolve => originalTimer(resolve, 40))
+    registry.get(JSON.stringify(['owner-fixture', body.projectID, 'half-done']))!.abort.abort()
+    registry.clear()
+    const finishedOne = events(await (await action('GET', 'half-done')).text())
+    assert.equal(finishedOne.filter((e) => e.type === 'candidate_done').length, 1)
+    assert.equal(finishedOne.filter((e) => e.type === 'candidate_error').length, 2)
+    assert.equal(streams.length, callsSoFar + 3, 'Restoring never calls a model')
+    assert.equal(fixture.judges, judgesSoFar)
+    assert.ok(readdirSync(join(dataDir, 'runs')).every((name) => /^[0-9a-f]{64}\.json(\.tmp)?$/.test(name)))
+    for (const [key, job] of parked) registry.set(key, job)
     const sample = [...registry.values()][0]
     registry.clear()
     for (let i = 0; i < 32; i++) registry.set(`busy-${i}`, { ...sample, done: false, completedAt: undefined, abort: new AbortController(), subscribers: new Set() })
     assert.equal((await post({ runID: 'over-capacity' })).status, 429)
-    assert.equal(streams.length, callsSoFar, 'Capacity rejection must not start model calls')
-    console.log('tournament-job-check ok: verified owner, refresh replay, no duplicate calls, explicit stop, completed seeds, duplicate designs, timeout, TTL and capacity')
+    assert.equal(streams.length, callsSoFar + 3, 'Capacity rejection must not start model calls')
+    console.log('tournament-job-check ok: verified owner, refresh replay, no duplicate calls, explicit stop, restart and disk restore, completed seeds, duplicate designs, timeout, TTL and capacity')
   } finally {
     globalThis.setTimeout = originalTimer
     for (const job of globals.__evoTournamentJobs?.values() || []) job.abort.abort()
+    rmSync(dataDir, { recursive: true, force: true })
     delete globals.__evoTournamentJobs
     delete globals.__evoTournamentFixture
   }

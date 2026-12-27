@@ -156,7 +156,7 @@ export async function POST(req: Request) {
       } catch { console.warn('[EvoStack][PREVIEW] Could not update the preview helper.') }
       const url = `https://${resumed.getHost(resolveSandboxPort(sandboxTemplate))}`
       const preview = await probePreview(url)
-      if (!preview.ok) return Response.json({ error: 'The saved preview is temporarily unavailable. Please retry.' }, { status: 503 })
+      if (!preview.ok) return Response.json({ error: 'The saved preview is temporarily unavailable. Please retry.', code: 'PREVIEW_UNREACHABLE' }, { status: 503 })
       const storedSource = fragmentSchema.safeParse(cachedWeb.fragment)
       let actualFragment = storedSource.success ? storedSource.data : fragment
       if (!storedSource.success) {
@@ -195,7 +195,8 @@ export async function POST(req: Request) {
     } catch (error) {
       if (!isMissingSandbox(error)) {
         console.warn('[EvoStack][RECONNECT] failed', error instanceof Error ? error.name : 'SandboxError')
-        return Response.json({ error: 'Unable to reconnect the saved preview. Please retry.' }, { status: reconnectErrorStatus(error) })
+        const status = reconnectErrorStatus(error)
+        return Response.json({ error: 'Unable to reconnect the saved preview. Please retry.', ...(status === 503 || status === 429 ? { code: 'PREVIEW_UNREACHABLE' } : {}) }, { status })
       }
       // Only a genuinely missing sandbox can use the paid creation path.
       const savedRecovery = fragmentSchema.safeParse(cachedWeb.recoveryFragment)

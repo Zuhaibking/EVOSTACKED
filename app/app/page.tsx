@@ -38,6 +38,8 @@ import {
   projectPath,
   listProjects,
   loadStore,
+  needsRunRestore,
+  watchSaves,
   pushVersion,
   saveWorkspace,
   setActiveId,
@@ -52,6 +54,7 @@ import { VariantId } from '@/lib/tournament'
 import { TournamentSubmitArgs, useTournament } from '@/lib/tournament-client'
 import { ExecutionResult } from '@/lib/types'
 import { createSandbox, isPreviewUnreachable } from '@/lib/sandbox-client'
+import { toast } from '@/components/ui/use-toast'
 import { withCarriedFiles } from '@/lib/carried-files'
 import { DiscoveryPanel } from '@/components/discovery/discovery-panel'
 import { EvidenceBoard } from '@/components/evidence/evidence-board'
@@ -182,6 +185,7 @@ export default function Home() {
   const inspectOpenRef = useRef(false)
   fragmentRef.current = fragment
   const storeRef = useRef<ProjectStore | null>(null)
+  const saveFailedRef = useRef(false)
   const workspaceRef = useRef<ProjectWorkspace>(blankWorkspace())
   const [inspectOpen, setInspectOpen] = useState(false)
   inspectOpenRef.current = inspectOpen
@@ -257,7 +261,7 @@ export default function Home() {
       setPreviewRestoreEpoch((value) => value + 1)
     }
     if (project.tournament?.candidates) {
-      if (project.hasTournament && (['generating', 'judging'].includes(project.tournament.phase) || Object.values(project.tournament.candidates).some((c) => c.error === 'interrupted by reload'))) {
+      if (project.hasTournament && (needsRunRestore(project) || ['generating', 'judging'].includes(project.tournament.phase) || Object.values(project.tournament.candidates).some((c) => c.error === 'interrupted by reload'))) {
         generationResumeRef.current = project
       }
       tournament.hydrate({
@@ -266,6 +270,7 @@ export default function Home() {
         candidates: project.tournament.candidates,
         verdict: project.tournament.verdict,
         phase: project.tournament.phase ?? 'done',
+        restore: needsRunRestore(project),
       })
     } else {
       tournament.reset()
@@ -292,21 +297,33 @@ export default function Home() {
 
   useEffect(() => {
     if (typeof window === 'undefined') return
-    let store = loadStore()
-    const incoming = new URLSearchParams(window.location.search).get('prompt')
-    const routedId = projectIdFromPath(window.location.pathname)
-    const requestedId = routedId || (window.location.pathname.startsWith('/app/') && window.location.pathname !== '/app/' ? window.location.pathname : null)
-    const project = requestedId ? getProjectById(store, requestedId) : getActive(store)
-    if (project) store = setActiveId(store, project.id)
-    storeRef.current = store
-    setProjectStore(store)
-    if (project) applyProject(project, 'replace')
-    else {
-      missingProjectRef.current = requestedId
-      setMissingProjectId(requestedId)
+    let current = true
+    const stopWatching = watchSaves((error) => {
+      if (error && !saveFailedRef.current) {
+        toast({ title: 'This project is not being saved', description: 'Your browser refused to store it. Keep this tab open, download the project, and free some browser storage.', variant: 'destructive' })
+      }
+      saveFailedRef.current = Boolean(error)
+    })
+    loadStore().then((loaded) => { if (current) openFirst(loaded) })
+    return () => { current = false; stopWatching() }
+
+    function openFirst(loaded: ProjectStore) {
+      let store = loaded
+      const incoming = new URLSearchParams(window.location.search).get('prompt')
+      const routedId = projectIdFromPath(window.location.pathname)
+      const requestedId = routedId || (window.location.pathname.startsWith('/app/') && window.location.pathname !== '/app/' ? window.location.pathname : null)
+      const project = requestedId ? getProjectById(store, requestedId) : getActive(store)
+      if (project) store = setActiveId(store, project.id)
+      storeRef.current = store
+      setProjectStore(store)
+      if (project) applyProject(project, 'replace')
+      else {
+        missingProjectRef.current = requestedId
+        setMissingProjectId(requestedId)
+      }
+      if (incoming?.trim()) setChatInput(incoming)
+      setHydrated(true)
     }
-    if (incoming?.trim()) setChatInput(incoming)
-    setHydrated(true)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
@@ -324,8 +341,14 @@ export default function Home() {
       stop()
       tournament.detach()
       if (!/^\/app(?:\/|$)/.test(window.location.pathname)) return
-      const store = loadStore()
-      const id = projectIdFromPath(window.location.pathname)
+      const path = window.location.pathname
+      const id = projectIdFromPath(path)
+      const loaded = storeRef.current
+      if (loaded && (!id || getProjectById(loaded, id))) openRouted(loaded, id)
+      // Not in this tab: it may have been created in another one.
+      else loadStore().then((store) => { if (window.location.pathname === path) openRouted(store, id) })
+    }
+    const openRouted = (store: ProjectStore, id: string | null) => {
       const requestedId = id || (window.location.pathname.startsWith('/app/') && window.location.pathname !== '/app/' ? window.location.pathname : null)
       const project = requestedId ? getProjectById(store, requestedId) : getActive(store)
       if (!project) {
@@ -557,16 +580,23 @@ export default function Home() {
   // Auto-select the winning candidate when verdict arrives.
   useEffect(() => {
     const winner = Object.values(tournament.candidates).find((c) => c.isWinner)
-    if (winner && !selectedCandidate) {
-      setSelectedCandidate(winner.id)
+    // Designs restored from their previews have no verdict: open one that works, without naming a winner.
+    const open = winner ?? (hasTournament && tournament.phase === 'done' && !tournament.verdict
+      ? Object.values(tournament.candidates).find((c) => c.status === 'done' && c.sandboxStatus === 'ready') : undefined)
+    if (open && !selectedCandidate) {
+      setSelectedCandidate(open.id)
     }
-  }, [tournament.candidates, selectedCandidate])
+  }, [tournament.candidates, tournament.phase, tournament.verdict, hasTournament, selectedCandidate])
 
   useEffect(() => {
     if (!hydrated || !session || missingProjectRef.current || !generationResumeRef.current) return
     const saved = generationResumeRef.current
     generationResumeRef.current = null
-    if (saved.tournament.runID) tournament.resume({ projectID: saved.id, runID: saved.tournament.runID })
+    if (saved.tournament.runID) {
+      // Other designs of this project are here already: a missing one is marked on its card, without an alarm.
+      const partial = Object.values(saved.tournament.candidates ?? {}).some((c) => c.status === 'done')
+      tournament.resume({ projectID: saved.id, runID: saved.tournament.runID }, partial)
+    }
     else startTournament(saved.messages, true)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [hydrated, session, projectStore?.activeId])
@@ -605,7 +635,7 @@ export default function Home() {
         if ('url' in nextResult && nextResult.sbxId && !c.evidence) measureCandidate(c.id, nextResult.sbxId, gen)
       }).catch((e) => {
         if (gen !== sandboxGen.current || controller.signal.aborted) return
-        tournament.noteSandbox(c.id, { sandboxStatus: 'error', sandboxError: e instanceof Error ? e.message : 'Preview failed to start.' })
+        tournament.noteSandbox(c.id, { sandboxStatus: 'error', sandboxError: e instanceof Error ? e.message : 'Preview failed to start.', sandboxOffline: isPreviewUnreachable(e) })
       }).finally(() => {
         if (previewJobs.current.get(c.id) === controller) previewJobs.current.delete(c.id)
       })
@@ -1214,7 +1244,7 @@ export default function Home() {
         judge: typeof c.scoreClarity === 'number' && typeof c.scoreFit === 'number' && typeof c.scorePolish === 'number'
           ? { clarity: c.scoreClarity, fit: c.scoreFit, polish: c.scorePolish }
           : null,
-        healthy: c.dqReason || c.sandboxStatus === 'error' || c.health?.state === 'FAILED' ? false : c.sandboxStatus === 'ready' ? true : null,
+        healthy: c.dqReason || (c.sandboxStatus === 'error' && !c.sandboxOffline) || c.health?.state === 'FAILED' ? false : c.sandboxStatus === 'ready' ? true : null,
         stage: c.evidence ? undefined : c.status === 'pending' || c.status === 'generating' ? 'Generating…' : c.sandboxStatus === 'ready' ? 'Measuring…' : c.sandboxStatus === 'error' ? undefined : 'Deploying preview…',
       }
     })
@@ -1311,7 +1341,7 @@ export default function Home() {
         <h1 className="font-display text-3xl">Project not found in this browser</h1>
         <p className="max-w-sm text-sm leading-relaxed text-muted-foreground">This workspace may have been deleted, or its saved browser data is unavailable.</p>
         <div className="mt-2 flex gap-2">
-          <Button variant="outline" onClick={() => { const store = loadStore(); storeRef.current = store; setProjectStore(store); applyProject(getActive(store)) }}>Open saved projects</Button>
+          <Button variant="outline" onClick={() => loadStore().then((store) => { storeRef.current = store; setProjectStore(store); applyProject(getActive(store)) })}>Open saved projects</Button>
           <Button onClick={handleNewProject}>New project</Button>
         </div>
       </main>
@@ -1577,7 +1607,8 @@ export default function Home() {
           ) : isBuilding ? (
             <ProcessingPane
               seconds={elapsed}
-              stage={isPreviewLoading ? 2 : tournament.phase === 'judging' ? 1 : 0}
+              stage={isPreviewLoading || tournament.phase === 'done' ? 2 : tournament.phase === 'judging' ? 1 : 0}
+              restoring={Object.values(tournament.candidates).some((c) => c.restoring)}
               readyCount={Object.values(tournament.candidates).filter((c) => c.status === 'done' || c.status === 'judging').length}
             />
           ) : (
@@ -1611,7 +1642,7 @@ export default function Home() {
   )
 }
 
-function ProcessingPane({ seconds, stage, readyCount }: { seconds: number; stage: number; readyCount: number }) {
+function ProcessingPane({ seconds, stage, readyCount, restoring }: { seconds: number; stage: number; readyCount: number; restoring: boolean }) {
   const mm = String(Math.floor(seconds / 60)).padStart(2, '0')
   const ss = String(seconds % 60).padStart(2, '0')
   const titles = ['An idea, taking shape.', 'Finding the strongest direction.', 'Bringing your design to life.']
@@ -1623,8 +1654,8 @@ function ProcessingPane({ seconds, stage, readyCount }: { seconds: number; stage
           <div className="flex h-12 w-12 items-center justify-center rounded-xl border border-border bg-card/60 text-foreground/70"><Layers3 className="h-5 w-5" strokeWidth={1.4} /></div>
           <span aria-label="Elapsed time" className="flex items-center gap-2 font-mono text-xs tabular-nums text-muted-foreground"><span className="h-1.5 w-1.5 rounded-full bg-brand animate-pulse" />{mm}:{ss}</span>
         </div>
-        <h2 role="status" aria-atomic="true" className="font-display text-[32px] font-medium leading-tight tracking-tight sm:text-[36px]">{titles[stage]}</h2>
-        <p className="mt-3 max-w-sm text-[13px] leading-relaxed text-muted-foreground">{descriptions[stage]}</p>
+        <h2 role="status" aria-atomic="true" className="font-display text-[32px] font-medium leading-tight tracking-tight sm:text-[36px]">{restoring ? 'Opening your saved designs.' : titles[stage]}</h2>
+        <p className="mt-3 max-w-sm text-[13px] leading-relaxed text-muted-foreground">{restoring ? 'Reading the finished source back. Nothing is being generated again.' : descriptions[stage]}</p>
         <div className="mt-8 grid grid-cols-3 border-t border-border/70 pt-5">
           {['Create', 'Compare', 'Preview'].map((label, index) => (
             <div key={label} className={`flex items-center gap-2 text-xs ${index === stage ? 'text-foreground' : index < stage ? 'text-muted-foreground' : 'text-muted-foreground/50'}`}>

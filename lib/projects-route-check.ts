@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
-import type { Candidate } from './tournament-client'
-import { createProject, getActive, getProjectById, projectIdFromPath, projectPath, prepareProjectForOpen, type ProjectStore } from './projects'
+import { disqualification, type Candidate } from './tournament-client'
+import { createProject, getActive, getProjectById, projectIdFromPath, projectPath, needsRunRestore, prepareProjectForOpen, type ProjectStore } from './projects'
 
 const project = createProject()
 const legacy = { ...createProject(), id: 'p_m1abc_123xyz' }
@@ -57,6 +57,15 @@ assert.equal(prepareProjectForOpen({ ...saved, selectedCandidate: undefined }).s
 const starting = prepareProjectForOpen({ ...saved, tournament: { ...saved.tournament, candidates: { ...candidates, playful: { ...candidates.playful, result: undefined, sandboxStatus: 'starting' } } } })
 assert.equal(starting.tournament.candidates?.playful.sandboxStatus, undefined)
 assert.equal(prepareProjectForOpen(project), project)
+const withPlayful = (change: Partial<Candidate>) => ({ ...saved, hasTournament: true, tournament: { ...saved.tournament, runID: 'run-1', candidates: { ...candidates, playful: { ...candidates.playful, result: undefined, ...change } } } })
+const offline = prepareProjectForOpen(withPlayful({ sandboxStatus: 'error', sandboxError: 'offline', sandboxOffline: true })).tournament.candidates!.playful
+assert.deepEqual([offline.sandboxStatus, offline.sandboxError, offline.sandboxOffline], [undefined, undefined, undefined], 'A preview that was only unreachable is tried again on reopen')
+assert.equal(prepareProjectForOpen(withPlayful({ sandboxStatus: 'error', sandboxError: 'Build failed' })).tournament.candidates!.playful.sandboxStatus, 'error', 'A real failure stays visible')
+assert.equal(disqualification({ ...candidates.rich, sandboxStatus: 'error', sandboxOffline: true }), null, 'A connection problem does not disqualify a design')
+assert.equal(disqualification({ ...candidates.rich, sandboxStatus: 'error' }), 'Preview failed')
+assert.equal(needsRunRestore(withPlayful({})), false)
+for (const status of ['pending', 'generating', 'error'] as const) assert.equal(needsRunRestore(withPlayful({ status, fragment: undefined })), true, 'A design without saved source is fetched again')
+assert.equal(needsRunRestore(withPlayful({ status: 'error', error: 'canceled' })), false)
 assert.equal(getProjectById(store, 'missing-project'), undefined)
 const sameEntry = { code: 'import Hero from "../components/Hero"; export default Hero', file_path: 'pages/index.tsx', template: 'nextjs-developer' }
 const multiCandidates = {

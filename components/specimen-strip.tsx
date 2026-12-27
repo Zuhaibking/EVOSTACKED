@@ -4,7 +4,7 @@ import { fragmentCodeText } from '@/lib/schema'
 import { describeUsage } from '@/lib/model-usage'
 import { Candidate } from '@/lib/tournament-client'
 import { candidateHealthLabel } from '@/lib/candidate-health'
-import { VariantId } from '@/lib/tournament'
+import { LOST_RUN, VariantId } from '@/lib/tournament'
 import { rankCandidates, type RankedCandidate } from '@/lib/evidence/score'
 import { DEFAULT_WEIGHTS } from '@/lib/evidence/types'
 import { Check, ChevronDown, ChevronUp, Loader2 } from 'lucide-react'
@@ -35,7 +35,7 @@ function statusDot(status: Candidate['status'], sandboxStatus?: Candidate['sandb
 
 /** Evidence-board view of a tournament candidate (measured metrics + judge + health). */
 function evidenceInput(c: Candidate) {
-  const failed = !!c.dqReason || c.status === 'error' || c.sandboxStatus === 'error' || c.health?.state === 'FAILED'
+  const failed = !!c.dqReason || c.status === 'error' || (c.sandboxStatus === 'error' && !c.sandboxOffline) || c.health?.state === 'FAILED'
   return {
     id: c.id,
     evidence: c.evidence,
@@ -224,12 +224,12 @@ function CandidateTab({
   const isGen = c.status === 'generating'
   const isError = c.status === 'error'
   const title = c.fragment?.title || (
-    isGen ? 'Creating your design…' : c.status === 'pending' ? 'Waiting to begin' : isError ? 'Generation failed' : c.label
+    isGen ? 'Creating your design…' : c.restoring ? 'Restoring your design…' : c.status === 'pending' ? 'Waiting to begin' : isError ? (c.error === LOST_RUN ? 'Design not saved' : 'Generation failed') : c.label
   )
   const error = c.sandboxError || c.error
   const status = c.sandboxStatus === 'error' && error
-    ? `Preview failed: ${error}`
-    : candidateHealthLabel(c.status, c.health, c.sandboxStatus) ?? STATUS_COPY[c.status]
+    ? `${c.sandboxOffline ? 'Preview offline' : 'Preview failed'}: ${error}`
+    : c.restoring ? 'Restoring' : candidateHealthLabel(c.status, c.health, c.sandboxStatus, c.sandboxOffline) ?? STATUS_COPY[c.status]
 
   return (
     <button
@@ -373,8 +373,8 @@ function CandidateCard({
           >
             {(isGen || c.sandboxStatus === 'starting') && <Loader2 className="h-3 w-3 animate-spin" />}
             {isWin
-              ? `★ ${candidateHealthLabel(c.status, c.health, c.sandboxStatus) || 'Selected'}`
-              : (candidateHealthLabel(c.status, c.health, c.sandboxStatus) ?? STATUS_COPY[c.status])}
+              ? `★ ${candidateHealthLabel(c.status, c.health, c.sandboxStatus, c.sandboxOffline) || 'Selected'}`
+              : (candidateHealthLabel(c.status, c.health, c.sandboxStatus, c.sandboxOffline) ?? STATUS_COPY[c.status])}
           </span>
         </div>
 

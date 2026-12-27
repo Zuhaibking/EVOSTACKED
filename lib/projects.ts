@@ -4,8 +4,10 @@ import { VariantId, Verdict } from './tournament'
 import { Candidate } from './tournament-client'
 import { ExecutionResult } from './types'
 import { DeepPartial } from 'ai'
+import { readProjects, writeProjects } from './project-db'
 import type { ProjectSpec } from './platform/types'
 
+/** Where projects lived before lib/project-db.ts. Read once to import them, and never changed or deleted. */
 export const PROJECTS_KEY = 'evostack.projects.v1'
 const LEGACY_RUN_KEY = 'evostack:run:v1'
 const SAVE_DEBOUNCE_MS = 280
@@ -91,12 +93,22 @@ export function prepareProjectForOpen(project: ProjectRecord): ProjectRecord {
     let next = id === selectedCandidate && project.fragment
       ? { ...candidate, fragment: project.fragment, result: project.result ?? candidate.result }
       : candidate
-    if (next.result || next.sandboxStatus === 'starting') {
-      next = { ...next, sandboxStatus: undefined, sandboxError: undefined }
+    if (next.result || next.sandboxStatus === 'starting' || next.sandboxOffline) {
+      next = { ...next, sandboxStatus: undefined, sandboxError: undefined, sandboxOffline: undefined }
     }
     return [id, next]
   })) as Record<VariantId, Candidate>
   return { ...project, selectedCandidate, tournament: { ...project.tournament, candidates } }
+}
+
+/**
+ * True when a saved run has designs whose finished source never reached this browser (it closed first, or
+ * the save was refused). The server still has them, so they are fetched again instead of shown as failed.
+ */
+export function needsRunRestore(project: ProjectRecord): boolean {
+  const { runID, candidates } = project.tournament
+  return Boolean(project.hasTournament && runID && candidates &&
+    Object.values(candidates).some((c) => c.status !== 'done' && c.error !== 'canceled'))
 }
 
 export function blankWorkspace(): ProjectWorkspace {
@@ -258,16 +270,6 @@ function readRaw(key: string): string | null {
   }
 }
 
-function writeRaw(key: string, value: string) {
-  try {
-    localStorage.setItem(key, value)
-    return true
-  } catch (e) {
-    console.warn('[projects] localStorage.setItem failed', e)
-    return false
-  }
-}
-
 function migrateLegacy(): ProjectStore | null {
   const raw = readRaw(LEGACY_RUN_KEY)
   if (!raw) return null
@@ -303,27 +305,98 @@ function migrateLegacy(): ProjectStore | null {
   }
 }
 
-export function loadStore(): ProjectStore {
-  if (typeof window === 'undefined') return emptyStore()
+function readLocalStorage(): ProjectStore | null {
   const raw = readRaw(PROJECTS_KEY)
   if (raw) {
     try {
       const parsed = sanitizeStore(JSON.parse(raw))
       if (parsed) return parsed
-      console.warn('[projects] store failed validation, reseeding')
+      console.warn('[projects] store failed validation')
     } catch (e) {
       console.warn('[projects] store JSON parse failed', e)
     }
   }
-  const migrated = migrateLegacy()
-  const store = migrated ?? emptyStore()
-  persistStore(store)
-  return store
+  return migrateLegacy()
 }
 
+/** The records already in browser storage, by reference, so a save writes only the projects that changed. */
+let stored = new Map<string, ProjectRecord>()
+let storedActiveId = ''
+let loading: Promise<ProjectStore> | null = null
+let onSave: ((error: unknown | null) => void) | undefined
+
+/** Called after every save: null when it was stored, the reason when it was not. */
+export function watchSaves(listener: typeof onSave) {
+  onSave = listener
+  return () => { if (onSave === listener) onSave = undefined }
+}
+
+export function loadStore(): Promise<ProjectStore> {
+  if (typeof window === 'undefined') return Promise.resolve(emptyStore())
+  loading ??= readStore().finally(() => { loading = null })
+  return loading
+}
+
+async function readStore(): Promise<ProjectStore> {
+  let saved
+  try {
+    saved = await readProjects()
+  } catch (e) {
+    console.warn('[projects] browser storage could not be read', e)
+    onSave?.(e)
+    return readLocalStorage() ?? emptyStore()
+  }
+  const projects: Record<string, ProjectRecord> = {}
+  for (const json of saved.records) {
+    try {
+      const project = sanitizeProject(JSON.parse(json))
+      if (project) projects[project.id] = project
+    } catch (e) {
+      console.warn('[projects] skipped an unreadable project', e)
+    }
+  }
+  stored = new Map(Object.entries(projects))
+  storedActiveId = saved.activeId ?? ''
+  let activeId = saved.activeId
+  if (!saved.migrated) {
+    const old = readLocalStorage()
+    const imported = Object.values(old?.projects ?? {}).filter((project) => !projects[project.id])
+    for (const project of imported) projects[project.id] = project
+    activeId ??= old?.activeId ?? null
+    try {
+      await writeProjects({ put: imported.map((project) => [project.id, JSON.stringify(project)]), migrated: true })
+      for (const project of imported) stored.set(project.id, project)
+      if (imported.length) console.info(`[projects] moved ${imported.length} saved projects to larger browser storage`)
+    } catch (e) {
+      console.warn('[projects] saved projects could not be moved', e) // tried again next time
+      onSave?.(e)
+    }
+  }
+  if (!Object.keys(projects).length) {
+    const store = emptyStore()
+    persistStore(store)
+    return store
+  }
+  return { version: 1, activeId: activeId && projects[activeId] ? activeId : mostRecentId(projects), projects }
+}
+
+/** Saves the projects that changed since the last save. The outcome goes to watchSaves(). */
 export function persistStore(store: ProjectStore) {
   if (typeof window === 'undefined') return
-  writeRaw(PROJECTS_KEY, JSON.stringify(store))
+  const changed = Object.values(store.projects).filter((project) => stored.get(project.id) !== project)
+  const removed = [...stored.keys()].filter((id) => !store.projects[id])
+  if (!changed.length && !removed.length && storedActiveId === store.activeId) return
+  for (const project of changed) stored.set(project.id, project)
+  for (const id of removed) stored.delete(id)
+  storedActiveId = store.activeId
+  writeProjects({ put: changed.map((project) => [project.id, JSON.stringify(project)]), remove: removed, activeId: store.activeId })
+    .then(() => onSave?.(null), (e) => {
+      console.warn('[projects] save failed', e)
+      // Not stored after all: the next save has to include these again.
+      for (const project of changed) if (stored.get(project.id) === project) stored.delete(project.id)
+      storedActiveId = ''
+      onSave?.(e)
+    })
 }
 
 export function listProjects(store: ProjectStore): ProjectRecord[] {

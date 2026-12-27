@@ -42,6 +42,10 @@ export type Candidate = {
   health?: CandidateHealth
   sandboxStatus?: 'starting' | 'ready' | 'error'
   sandboxError?: string
+  /** The preview could not be reached. That says nothing about the design, so it is not a failure. */
+  sandboxOffline?: boolean
+  /** Finished on the server; its source is being fetched again. */
+  restoring?: boolean
   runtimeError?: string
   result?: ExecutionResult
 }
@@ -82,7 +86,7 @@ export type TournamentResumeArgs = { projectID: string; runID: string }
 /** Current reason this candidate cannot win, or null when it is eligible so far. */
 export function disqualification(c: Candidate): string | null {
   if (c.status === 'error') return 'Generation failed'
-  if (c.sandboxStatus === 'error') return 'Preview failed'
+  if (c.sandboxStatus === 'error') return c.sandboxOffline ? null : 'Preview failed'
   if (c.runtimeError) return 'Runtime error in preview'
   if (c.health?.state === 'FAILED') return 'Failed health checks'
   if (c.health?.runtimeStatus === 'failed') return 'Failed runtime check'
@@ -207,6 +211,8 @@ export function useTournament() {
       phase: 'idle' | 'generating' | 'judging' | 'done'
       runID?: string
       projectID?: string
+      /** Unfinished designs are about to be fetched from the server again. */
+      restore?: boolean
     }) => {
       detach()
       runRef.current = snap.runID ? { projectID: snap.projectID, runID: snap.runID } : null
@@ -224,6 +230,10 @@ export function useTournament() {
         if (candidate.status === 'error' && candidate.error === 'interrupted by reload') {
           interrupted = true
           candidate = { ...candidate, status: candidate.fragment ? 'generating' : 'pending', error: undefined }
+        }
+        if (snap.restore && candidate.status !== 'done' && candidate.error !== 'canceled') {
+          interrupted = true
+          candidate = { ...candidate, status: 'pending', restoring: true }
         }
         next[id] = candidate
       }
@@ -267,12 +277,12 @@ export function useTournament() {
           return evt.model && !candidate.model ? { ...current, [evt.id]: { ...candidate, model: evt.model } } : current
         }
         if (evt.type === 'candidate_start') {
-          return { ...current, [evt.id]: { ...candidate, status: 'generating', error: undefined, model, modelNote: evt.note ?? candidate.modelNote } }
+          return { ...current, [evt.id]: { ...candidate, status: 'generating', error: undefined, restoring: undefined, model, modelNote: evt.note ?? candidate.modelNote } }
         }
         if (evt.type === 'candidate_chunk' || evt.type === 'candidate_done') {
-          return { ...current, [evt.id]: { ...candidate, status: evt.type === 'candidate_done' ? 'done' : 'generating', fragment: evt.fragment, error: undefined, model } }
+          return { ...current, [evt.id]: { ...candidate, status: evt.type === 'candidate_done' ? 'done' : 'generating', fragment: evt.fragment, error: undefined, restoring: undefined, model } }
         }
-        return settle({ ...current, [evt.id]: { ...candidate, status: 'error', error: evt.error, model } })
+        return settle({ ...current, [evt.id]: { ...candidate, status: 'error', error: evt.error, restoring: undefined, model } })
       })
     } else if (evt.type === 'verdict') {
       verdictRef.current = evt.verdict
@@ -310,9 +320,9 @@ export function useTournament() {
     const isCurrent = () => abortRef.current === ctrl && !ctrl.signal.aborted
     if (!res.ok || !res.body) {
       const txt = await res.text().catch(() => '')
-      throw new Error(res.status === 404
-        ? 'This saved generation is no longer available on the server. Your saved source is intact; start a new generation to continue.'
-        : txt || `tournament request failed: ${res.status}`)
+      let reason = txt
+      try { reason = (JSON.parse(txt) as { error?: string }).error || txt } catch { /* Not JSON: shown as it is. */ }
+      throw new Error(reason || `tournament request failed: ${res.status}`)
     }
     const reader = res.body.getReader()
     const decoder = new TextDecoder()
@@ -340,7 +350,7 @@ export function useTournament() {
     if (isCurrent() && !completed) throw new Error('Generation connection closed before completion. Reopen this workspace to reconnect to the saved run.')
   }, [applyEvent])
 
-  const connect = useCallback(async (args: TournamentResumeArgs | TournamentSubmitArgs, fresh: boolean, preserveCompleted = false) => {
+  const connect = useCallback(async (args: TournamentResumeArgs | TournamentSubmitArgs, fresh: boolean, preserveCompleted = false, quiet = false) => {
     detach()
     const id = args.runID ?? (typeof crypto.randomUUID === 'function' ? crypto.randomUUID() : `r_${Date.now().toString(36)}_${Math.random().toString(36).slice(2)}`)
     const run = { projectID: args.projectID, runID: id }
@@ -392,9 +402,9 @@ export function useTournament() {
       // this tab. Check the saved identity before authorizing another paid run.
       if (!receivedResponse && run.projectID) setCanResume(true)
       const message = e?.message ?? 'tournament failed'
-      setError(message)
+      if (!quiet) setError(message)
       setCandidates((current) => Object.fromEntries(Object.entries(current).map(([candidateID, candidate]) => [candidateID,
-        ['pending', 'generating', 'judging'].includes(candidate.status) ? { ...candidate, status: 'error', error: message } : candidate,
+        ['pending', 'generating', 'judging'].includes(candidate.status) ? { ...candidate, status: 'error', error: (candidate.restoring && !/no longer available/.test(candidate.error ?? '') && candidate.error) || message, restoring: undefined } : candidate,
       ])) as Record<VariantId, Candidate>)
       setPhase('done')
     } finally {
@@ -403,7 +413,7 @@ export function useTournament() {
   }, [detach, readStream])
 
   const submit = useCallback((args: TournamentSubmitArgs, preserveCompleted = false) => connect(args, true, preserveCompleted), [connect])
-  const resume = useCallback((args: TournamentResumeArgs) => connect(args, false), [connect])
+  const resume = useCallback((args: TournamentResumeArgs, quiet = false) => connect(args, false, false, quiet), [connect])
 
   const noteHealth = useCallback((id: VariantId, health: CandidateHealth) => {
     setCandidates((c) => {
@@ -412,11 +422,11 @@ export function useTournament() {
     })
   }, [settle])
 
-  const noteSandbox = useCallback((id: VariantId, update: Partial<Pick<Candidate, 'sandboxStatus' | 'sandboxError' | 'runtimeError' | 'result' | 'fragment'>>) => {
+  const noteSandbox = useCallback((id: VariantId, update: Partial<Pick<Candidate, 'sandboxStatus' | 'sandboxError' | 'sandboxOffline' | 'runtimeError' | 'result' | 'fragment'>>) => {
     setCandidates((c) => {
       if (!c[id]) return c
       const health = update.result && 'health' in update.result ? update.result.health : c[id].health
-      return settle({ ...c, [id]: { ...c[id], ...update, health } })
+      return settle({ ...c, [id]: { ...c[id], ...('sandboxStatus' in update ? { sandboxOffline: undefined } : {}), ...update, health } })
     })
   }, [settle])
 
